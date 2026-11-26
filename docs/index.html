@@ -1,0 +1,60 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>gpu-checkup reports</title>
+<style>
+:root {
+  color-scheme: light dark;
+  --page: #ffffff;
+  --ink: #1b2126;
+  --steel: #5b6670;
+  --rule: #e3e7eb;
+  --link: #1f6fc9;
+  --font-display: "Bahnschrift", "DIN Alternate", "DIN 2014", "D-DIN", "Segoe UI Variable Display", system-ui, sans-serif;
+  --font-text: "Segoe UI Variable Text", "Segoe UI", system-ui, -apple-system, "Helvetica Neue", Arial, sans-serif;
+}
+@media (prefers-color-scheme: dark) {
+  :root { --page: #14181c; --ink: #e8ecef; --steel: #9aa5af; --rule: #2a3137; --link: #6aaef5; }
+}
+body { margin: 0; background: var(--page); color: var(--ink); font: 16px/1.55 var(--font-text); }
+main { max-width: 720px; margin: 0 auto; padding: 48px 24px 64px; }
+h1, h2 { font-family: var(--font-display); font-weight: 600; }
+h1 { margin: 0; font-size: 34px; line-height: 1.15; }
+.lede { margin: 12px 0 0; color: var(--steel); }
+h2 { margin: 40px 0 0; padding-bottom: 8px; font-size: 21px; border-bottom: 2px solid var(--ink); }
+ul { list-style: none; margin: 0; padding: 0; }
+li { padding: 14px 0; border-bottom: 1px solid var(--rule); }
+a { color: var(--link); font-weight: 600; text-underline-offset: 3px; }
+li p { margin: 4px 0 0; color: var(--steel); font-size: 14.5px; }
+img { display: block; width: 100%; height: auto; margin-top: 28px; border-radius: 14px; }
+footer { margin-top: 40px; color: var(--steel); font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+<h1>gpu-checkup reports</h1>
+<p class="lede">HTML reports from gpu-checkup, a health checkup for NVIDIA GPUs on Windows. Each report is one self-contained file.</p>
+<img src="real/rtx5050-laptop_hero.gif" alt="Report header from a real RTX 5050 Laptop GPU with two spinning fans and a green light for a healthy verdict.">
+
+<h2>Real hardware</h2>
+<ul>
+  <li><a href="real/rtx5050-laptop_quick-checkup.html">RTX 5050 Laptop GPU: quick checkup</a>
+    <p>Healthy. One-minute heat test at 71 °C, no errors in 6.0 GB of VRAM, 97% of FP32 peak. <a href="real/rtx5050-laptop_quick-checkup.json">JSON</a></p></li>
+  <li><a href="real/rtx5050-laptop_vram95.html">RTX 5050 Laptop GPU: VRAM test at 95%</a>
+    <p>Healthy. No errors in 6.6 GB of VRAM (<code>--vram-pct 95 --soak 0</code>). <a href="real/rtx5050-laptop_vram95.json">JSON</a></p></li>
+</ul>
+
+<h2>Simulator</h2>
+<ul>
+  <li><a href="sample-report-warnings.html">Simulated GPU with two planted faults</a>
+    <p>Shows how a PCIe link stuck at Gen3 and a cooler that cannot keep up are reported.</p></li>
+  <li><a href="sample-report-healthy.html">Simulated healthy GPU</a>
+    <p>Every check passes. The numbers are synthetic.</p></li>
+</ul>
+
+<footer><a href="https://github.com/Yashvardhan0505/gpu-checkup">Source code on GitHub</a></footer>
+</main>
+</body>
+</html>

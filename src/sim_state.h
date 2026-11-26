@@ -1,0 +1,54 @@
+// Shared state between the simulated backend and the simulated telemetry, so
+// the fake temperatures and clocks react to the fake load.
+#pragma once
+
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <mutex>
+#include <string>
+
+#include "common.h"
+
+namespace gc {
+
+struct SimFaults {
+  bool compute = false;  // corrupt one FMA result on one "SM"
+  bool tensor = false;   // corrupt one tensor-core result
+  bool thermal = false;  // run hot and throttle during the heat test
+  bool pcie = false;     // train the link at Gen3 x8
+  bool power = false;    // power limit lowered below default
+  bool battery = false;  // the "laptop" runs on battery
+  bool laptop = false;   // present the simulated GPU as a laptop GPU
+  bool powersave = false;  // first ~20 s of the heat test stuck in a power-saving state
+};
+
+struct SimState {
+  std::atomic<int> load{0};  // 0 idle, 1 heavy compute, 2 memory / PCIe traffic
+  std::mutex mu;
+  bool started = false;
+  std::chrono::steady_clock::time_point last;
+  double temp = 37.0;
+  uint32_t rng = 0x2545F491u;
+  SimFaults faults;
+  bool stress_started = false;
+  std::chrono::steady_clock::time_point stress_start;
+};
+
+SimState& sim_state();
+PowerSource sim_power_source();
+// Parses "compute,thermal,pcie,power,tensor"; returns false on an unknown name.
+bool sim_set_faults(const std::string& list, std::string& err);
+
+class SimLoad {  // RAII: mark the simulated GPU as busy for a scope
+ public:
+  explicit SimLoad(int level) : prev_(sim_state().load.exchange(level)) {}
+  ~SimLoad() { sim_state().load.store(prev_); }
+  SimLoad(const SimLoad&) = delete;
+  SimLoad& operator=(const SimLoad&) = delete;
+
+ private:
+  int prev_;
+};
+
+}  // namespace gc

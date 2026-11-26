@@ -1,0 +1,736 @@
+// Unit tests for everything that does not need a GPU: the shared kernel logic
+// (run on the CPU), VRAM fault detection through the simulator, the PASS/WARN/
+// FAIL thresholds, event-log parsing, escaping and option parsing.
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+
+#include "backend.h"
+#include "checks.h"
+#include "eventlog.h"
+#include "kernels_common.h"
+#include "options.h"
+#include "report.h"
+#include "sim_state.h"
+
+using namespace gc;
+
+static int g_fail = 0, g_pass = 0;
+#define EXPECT(cond)                                                    \
+  do {                                                                  \
+    if (cond) {                                                         \
+      ++g_pass;                                                         \
+    } else {                                                            \
+      ++g_fail;                                                         \
+      std::printf("  FAILED %s:%d: %s\n", __FILE__, __LINE__, #cond);   \
+    }                                                                   \
+  } while (0)
+#define EXPECT_EQ(a, b) EXPECT((a) == (b))
+
+static int popcount32(uint32_t x) {
+  int n = 0;
+  while (x) {
+    x &= x - 1;
+    ++n;
+  }
+  return n;
+}
+
+static void test_patterns() {
+  PatternParams w1{PatWalkingOnes, 0, 0}, w0{PatWalkingZeros, 5, 0}, cb{PatCheckerboard, 0x55555555u, 0};
+  for (uint64_t g = 0; g < 200; ++g) {
+    EXPECT_EQ(popcount32(pattern_value(w1, g)), 1);
+    EXPECT_EQ(popcount32(pattern_value(w0, g)), 31);
+    EXPECT_EQ(pattern_value(cb, g), (g & 1) ? 0xAAAAAAAAu : 0x55555555u);
+  }
+  // Walking ones covers every bit position across 32 consecutive words.
+  uint32_t all = 0;
+  for (uint64_t g = 0; g < 32; ++g) all |= pattern_value(w1, g);
+  EXPECT_EQ(all, 0xFFFFFFFFu);
+  // Address pattern: unique per word below 2^32 words, and differs across the 16 GB boundary.
+  PatternParams ad{PatAddress, 0, 0x1234u};
+  EXPECT(pattern_value(ad, 7) != pattern_value(ad, 8));
+  EXPECT(pattern_value(ad, 5) != pattern_value(ad, 5 + (1ull << 32)));
+  // Random data: seed matters, bits are balanced.
+  PatternParams r1{PatRandom, 0, 1}, r2{PatRandom, 0, 2};
+  int same = 0;
+  long long ones = 0;
+  for (uint64_t g = 0; g < 4096; ++g) {
+    same += pattern_value(r1, g) == pattern_value(r2, g);
+    ones += popcount32(pattern_value(r1, g));
+  }
+  EXPECT(same < 5);
+  double frac = (double)ones / (4096.0 * 32.0);
+  EXPECT(frac > 0.48 && frac < 0.52);
+}
+
+static void test_verify_word_logic() {
+  std::vector<uint32_t> mem(1024);
+  VramErrorState st;
+  std::memset(&st, 0, sizeof(st));
+  PatternParams ad{PatAddress, 0, 99};
+  for (uint64_t i = 0; i < mem.size(); ++i) vram_fill_word(mem.data(), i, 1000, ad, false);
+  mem[17] ^= 1u << 9;   // a flipped bit
+  mem[300] = mem[299];  // an aliased address
+  for (uint64_t i = 0; i < mem.size(); ++i) vram_verify_word(mem.data(), i, 1000, ad, false, false, &st);
+  EXPECT_EQ(st.count, 2ull);
+  EXPECT_EQ(st.logged, 2u);
+  EXPECT_EQ(st.log[0].word_index, 1017ull);
+  EXPECT_EQ(st.bit_counts[9], 1u);
+  // Moving inversion on clean memory: verify P + write ~P, then verify ~P.
+  std::memset(&st, 0, sizeof(st));
+  PatternParams rnd{PatRandom, 0, 7};
+  for (uint64_t i = 0; i < mem.size(); ++i) vram_fill_word(mem.data(), i, 0, rnd, false);
+  for (uint64_t i = 0; i < mem.size(); ++i) vram_verify_word(mem.data(), i, 0, rnd, false, true, &st);
+  for (uint64_t i = 0; i < mem.size(); ++i) vram_verify_word(mem.data(), i, 0, rnd, true, false, &st);
+  EXPECT_EQ(st.count, 0ull);
+  // The log caps at kVramErrLogCap while the count keeps going.
+  std::memset(&st, 0, sizeof(st));
+  for (int i = 0; i < 100; ++i) record_vram_error(&st, (unsigned long long)i, 0u, 3u);
+  EXPECT_EQ(st.count, 100ull);
+  EXPECT_EQ(st.logged, 100u);
+  EXPECT_EQ(st.bit_counts[0], 100u);
+  EXPECT_EQ(st.bit_counts[1], 100u);
+  VramErrorState acc;
+  std::memset(&acc, 0, sizeof(acc));
+  merge_vram_errors(acc, st);
+  EXPECT_EQ(acc.count, 100ull);
+  EXPECT_EQ(acc.logged, 100u);
+  EXPECT_EQ(acc.log[63].word_index, 63ull);
+}
+
+static void test_fma_exactness_math() {
+  uint32_t seeds[] = {0u, 1u, 0xDEADBEEFu, 0xFFFFFFFFu};
+  for (uint32_t seed : seeds) {
+    float acc[kFmaChains];
+    for (uint32_t t = 0; t < (uint32_t)kFmaThreads; t += 17) {
+      fma_exact_thread(seed, t, kFmaIters, acc);
+      for (int c = 0; c < kFmaChains; ++c) {
+        long long e = fma_expected_value(seed, t, kFmaIters, c);
+        EXPECT((double)acc[c] == (double)e);
+        EXPECT(std::llabs(e) < (1ll << 24));
+      }
+    }
+  }
+  for (int i = 0; i < 1000; ++i) {
+    int a = fma_in_a(123u, (uint32_t)i, (uint32_t)i * 3u, 1);
+    int b = fma_in_b(123u, (uint32_t)i, (uint32_t)i * 3u, 1);
+    EXPECT(a >= -8 && a <= 8);
+    EXPECT(b >= -7 && b <= 7);
+  }
+}
+
+static void test_tensor_math() {
+  uint32_t seed = 77;
+  for (int m = 0; m < 16; m += 5)
+    for (int n = 0; n < 16; n += 3) {
+      float acc = 0.0f;
+      for (int r = 0; r < kTcReps; ++r)
+        for (int k = 0; k < kTcK; ++k)
+          acc += (float)tc_a_value(seed, (uint32_t)m, (uint32_t)k) * (float)tc_b_value(seed, (uint32_t)k, (uint32_t)n);
+      long long e = tc_expected_value(seed, m, n);
+      EXPECT((double)acc == (double)e);
+      EXPECT(std::llabs(e) <= 4ll * kTcK * kTcReps);
+    }
+  for (int i = 0; i < 2000; ++i) {
+    int v = tc_a_value(9u, (uint32_t)(i % 16), (uint32_t)i);
+    EXPECT(v >= -2 && v <= 2);
+  }
+}
+
+static void test_sim_vram_fault_injection() {
+  auto be = make_sim_backend();
+  DeviceInfo d;
+  std::string err;
+  EXPECT(be->open(0, d, err));
+  uint64_t got = be->vram_allocate(8ull << 20);
+  EXPECT_EQ(got, 8ull << 20);
+  auto plan = build_vram_plan(false, false, 1234);
+  EXPECT_EQ((int)plan.size(), 13);
+  VramRunResult clean = run_vram_plan(*be, plan, 0, 1234, nullptr, "t");
+  EXPECT_EQ(clean.total_errors, 0ull);
+  EXPECT_EQ(clean.steps, 13);
+  EXPECT_EQ(clean.passes, 1 * 2 + 8 * 2 + 4 * 3);
+  VramRunResult inj = run_vram_plan(*be, plan, 37, 1234, nullptr, "t");
+  EXPECT_EQ(inj.injected, 37);
+  EXPECT_EQ(inj.total_errors, 37ull);
+  unsigned long long bits = 0;
+  for (int b = 0; b < 32; ++b) bits += inj.bit_counts[b];
+  EXPECT_EQ(bits, 37ull);
+  EXPECT_EQ(inj.first_errors.size(), (size_t)16);
+  for (const auto& e : inj.first_errors) EXPECT_EQ(popcount32(e.second.expected ^ e.second.actual), 1);
+  EXPECT_EQ(inj.families[0].family, std::string("Address in address"));
+  EXPECT_EQ(inj.families[0].errors, 37ull);
+  inj.bytes_tested = got;
+  CheckResult r = eval_vram(inj, d, false, 0);
+  EXPECT(r.status == Status::Fail);
+  EXPECT(r.summary.find("planted") != std::string::npos);
+  be->vram_release();
+
+  // Coverage accounting with the real RTX 5050 Laptop numbers: 7.9 GB visible, 6.65 GB free when the
+  // test allocated (after the heat-test buffers), 90% of that tested.
+  DeviceInfo lap;
+  lap.total_mem = 8518369280ull;
+  VramRunResult cov;
+  cov.free_before = 7413432320ull - (256ull << 20);
+  cov.bytes_tested = cov.free_before / 100 * 90;
+  cov.vram_pct = 90;
+  cov.steps = 13;
+  CheckResult c = eval_vram(cov, lap, false, 0);
+  EXPECT(c.status == Status::Pass);
+  std::string in_use, kept;
+  for (const auto& f : c.facts) {
+    if (f.label == "Already in use") in_use = f.value;
+    if (f.label == "Kept free") kept = f.value;
+  }
+  EXPECT_EQ(in_use, std::string("1.3 GB (Windows, other programs and this tool)"));
+  EXPECT_EQ(kept, std::string("681 MB safety margin (--vram-pct 90)"));
+  EXPECT(!c.notes.empty() && c.notes[0].find("75% of the VRAM was tested") == 0);
+  EXPECT(eval_vram(cov, lap, true, 0).notes.empty());  // the hot rerun does not repeat it
+  VramRunResult cov_inj = cov;                          // nor does a fault-injection run
+  cov_inj.injected = 3;
+  cov_inj.total_errors = 3;
+  for (const auto& n : eval_vram(cov_inj, lap, false, 0).notes) EXPECT(n.find("was tested") == std::string::npos);
+  VramRunResult unknown_free = cov;  // simulator or older callers: no breakdown, no crash
+  unknown_free.free_before = 0;
+  for (const auto& f : eval_vram(unknown_free, lap, false, 0).facts) EXPECT(f.label != "Already in use");
+  auto full = build_vram_plan(true, false, 1);
+  EXPECT_EQ((int)full.size(), 3 * (1 + 32 + 32 + 1 + 1 + 4));
+  EXPECT_EQ((int)build_vram_plan(false, true, 1).size(), 4);
+}
+
+static void test_sim_compute_faults() {
+  auto be = make_sim_backend();
+  DeviceInfo d;
+  std::string err;
+  be->open(0, d, err);
+  ExactResult ok = be->fma_exactness(42);
+  EXPECT(ok.ran);
+  EXPECT_EQ(ok.mismatches, 0ll);
+  EXPECT_EQ(ok.sms_seen, 28);
+  EXPECT(sim_set_faults("compute,tensor", err));
+  ExactResult bad = be->fma_exactness(42);
+  EXPECT_EQ(bad.mismatches, 1ll);
+  EXPECT_EQ(bad.bad_smids.size(), (size_t)1);
+  EXPECT_EQ(bad.bad_smids[0], 17u);
+  ExactResult tbad = be->tensor_exactness(42);
+  EXPECT_EQ(tbad.mismatches, 1ll);
+  CheckResult r = eval_exact(bad, d, "compute", "x", "FP32 units");
+  EXPECT(r.status == Status::Fail);
+  EXPECT(!sim_set_faults("bogus", err));
+  EXPECT(sim_set_faults("", err));  // reset
+  EXPECT_EQ(be->fma_exactness(42).mismatches, 0ll);
+}
+
+static DeviceInfo sample_device() {
+  DeviceInfo d;
+  d.name = "Test GPU";
+  d.cc_major = 8;
+  d.cc_minor = 6;
+  d.sm_count = 82;
+  d.total_mem = 24ull << 30;
+  d.bus_width_bits = 384;
+  d.max_mem_mhz = 9751;
+  d.max_sm_mhz = 2100;
+  d.pcie_max_gen = 4;
+  d.pcie_max_width = 16;
+  d.power_limit_w = 350;
+  d.power_default_w = 350;
+  d.temp_slowdown_c = 93;
+  d.nvml = true;
+  return d;
+}
+
+static void test_thresholds() {
+  DeviceInfo d = sample_device();
+  EXPECT(std::fabs(theoretical_mem_gbps(d) - 936.0) < 1.0);  // RTX 3090 spec
+  DeviceInfo a100;
+  a100.max_mem_mhz = 1215;
+  a100.bus_width_bits = 5120;
+  EXPECT(std::fabs(theoretical_mem_gbps(a100) - 1555.2) < 1.0);
+  EXPECT(std::fabs(pcie_lane_gbps(4) * 16 - 31.5) < 0.1);
+  EXPECT_EQ(fp32_lanes_per_sm(8, 6), 128);
+  EXPECT_EQ(fp32_lanes_per_sm(8, 0), 64);
+  EXPECT_EQ(fp32_lanes_per_sm(7, 5), 64);
+  EXPECT_EQ(fp32_lanes_per_sm(12, 0), 128);
+  EXPECT_EQ(default_max_temp(d), 91);
+  DeviceInfo hot = d;
+  hot.temp_slowdown_c = 100;
+  EXPECT_EQ(default_max_temp(hot), 92);
+
+  // power limit
+  EXPECT(eval_power_limit(d).status == Status::Pass);
+  DeviceInfo low = d;
+  low.power_limit_w = 250;
+  EXPECT(eval_power_limit(low).status == Status::Warn);
+  DeviceInfo high = d;
+  high.power_limit_w = 400;
+  EXPECT(eval_power_limit(high).status == Status::Info);
+  DeviceInfo none = d;
+  none.power_default_w = -1;
+  EXPECT(eval_power_limit(none).status == Status::Skip);
+  DeviceInfo lap_pw = d;  // RTX 5050 Laptop: 100 W limit, 35 W driver default
+  lap_pw.laptop = true;
+  lap_pw.power_limit_w = 100;
+  lap_pw.power_default_w = 35;
+  CheckResult lp = eval_power_limit(lap_pw);
+  EXPECT(lp.status == Status::Info);
+  EXPECT(lp.summary.find("Laptop power range") == 0);
+  EXPECT(lp.notes[0].find("overclock") != std::string::npos && lp.notes[0].find("not an overclock") != std::string::npos);
+  EXPECT(lp.summary.find("driver default 35 W") != std::string::npos);
+  DeviceInfo lap_low = lap_pw;  // on battery or in a quiet mode: informational on a laptop
+  lap_low.power_limit_w = 20;
+  CheckResult ll = eval_power_limit(lap_low);
+  EXPECT(ll.status == Status::Info);
+  EXPECT(ll.notes[0].find("battery") != std::string::npos);
+  EXPECT(ll.notes[0].find("mining") == std::string::npos);
+
+  // PCIe
+  PcieResult p;
+  p.h2d_gbps = 25.0;
+  p.d2h_gbps = 26.0;
+  p.bytes = 256 << 20;
+  p.reps = 12;
+  LinkObservation full_link;
+  full_link.samples = 5;
+  full_link.max_gen = 4;
+  full_link.max_width = 16;
+  EXPECT(eval_pcie(p, d, full_link).status == Status::Pass);
+  LinkObservation gen3 = full_link;
+  gen3.max_gen = 3;
+  EXPECT(eval_pcie(p, d, gen3).status == Status::Warn);
+  LinkObservation x8 = full_link;
+  x8.max_width = 8;
+  CheckResult desk_x8 = eval_pcie(p, d, x8);
+  EXPECT(desk_x8.status == Status::Pass);  // many desktop cards are x8 by design: note, not warning
+  EXPECT(!desk_x8.notes.empty());
+  LinkObservation x4 = full_link;
+  x4.max_width = 4;
+  EXPECT(eval_pcie(p, d, x4).status == Status::Warn);
+  // The real RTX 5050 Laptop run: Gen5 x8 on a chip that reports x16, 16.4 / 14.0 GB/s.
+  DeviceInfo lap = d;
+  lap.laptop = true;
+  lap.pcie_max_gen = 5;
+  LinkObservation g5x8;
+  g5x8.samples = 10;
+  g5x8.max_gen = 5;
+  g5x8.max_width = 8;
+  PcieResult lap_r = p;
+  lap_r.h2d_gbps = 16.4;
+  lap_r.d2h_gbps = 14.0;
+  lap_r.trials = 3;
+  CheckResult lap_c = eval_pcie(lap_r, lap, g5x8);
+  bool best_of = false;
+  for (const auto& f : lap_c.facts) best_of |= f.label == "Transfer size" && f.value == "256 MB x 12, best of 3 runs";
+  EXPECT(best_of);
+  EXPECT(lap_c.status == Status::Pass);
+  EXPECT(lap_c.summary.find("normal for a laptop") != std::string::npos);
+  bool slot_label = false, chip_label = false;  // a laptop has no slot: the x16 is the chip's maximum
+  for (const auto& f : lap_c.facts) {
+    if (f.label.find("slot") != std::string::npos) slot_label = true;
+    if (f.label == "Max the driver reports (chip)" && f.value == "Gen5 x16") chip_label = true;
+  }
+  EXPECT(!slot_label);
+  EXPECT(chip_label);
+  for (const auto& f : eval_pcie(p, d, full_link).facts)
+    if (f.label == "Best link for this GPU + slot") chip_label = false;  // desktops keep the slot wording
+  EXPECT(!chip_label);
+  DeviceInfo gen5_on_gen4 = d;  // a Gen5 GPU in a Gen4 platform: a platform limit, worded per form factor
+  gen5_on_gen4.pcie_gpu_max_gen = 5;
+  bool slot_note = false, laptop_note = false;
+  for (const auto& n : eval_pcie(p, gen5_on_gen4, full_link).notes)
+    if (n.find("this slot or platform tops out at Gen4") != std::string::npos) slot_note = true;
+  gen5_on_gen4.laptop = true;
+  for (const auto& n : eval_pcie(p, gen5_on_gen4, full_link).notes)
+    if (n.find("this laptop tops out at Gen4") != std::string::npos) laptop_note = true;
+  EXPECT(slot_note);
+  EXPECT(laptop_note);
+  PcieResult lap_slow = lap_r;
+  lap_slow.h2d_gbps = lap_slow.d2h_gbps = 10.0;  // 32% of Gen5 x8
+  EXPECT(eval_pcie(lap_slow, lap, g5x8).status == Status::Warn);
+  LinkObservation g3x8_lap = g5x8;  // laptop link stuck at Gen3: laptop advice, no riser talk
+  g3x8_lap.max_gen = 3;
+  CheckResult lap_g3 = eval_pcie(lap_r, lap, g3x8_lap);
+  EXPECT(lap_g3.status == Status::Warn);
+  EXPECT(lap_g3.notes[0].find("battery") != std::string::npos);
+  EXPECT(lap_g3.notes[0].find("riser") == std::string::npos);
+  LinkObservation x4_lap = g5x8;
+  x4_lap.max_width = 4;
+  CheckResult lap_x4 = eval_pcie(lap_r, lap, x4_lap);
+  EXPECT(lap_x4.status == Status::Warn);
+  EXPECT(lap_x4.notes[0].find("riser") == std::string::npos);
+  EXPECT(is_laptop_gpu("NVIDIA GeForce RTX 5050 Laptop GPU"));
+  EXPECT(is_laptop_gpu("NVIDIA GeForce RTX 2070 with Max-Q Design"));
+  EXPECT(!is_laptop_gpu("NVIDIA GeForce RTX 4090"));
+  PcieResult slow = p;
+  slow.h2d_gbps = slow.d2h_gbps = 5.0;
+  EXPECT(eval_pcie(slow, d, full_link).status == Status::Fail);
+  // Gen3 x8 moving 6.6 GB/s is healthy for that link: the degraded link is the warning.
+  PcieResult g3x8 = p;
+  g3x8.h2d_gbps = 6.4;
+  g3x8.d2h_gbps = 6.6;
+  LinkObservation deg = full_link;
+  deg.max_gen = 3;
+  deg.max_width = 8;
+  EXPECT(eval_pcie(g3x8, d, deg).status == Status::Warn);
+  LinkObservation unknown;
+  EXPECT(eval_pcie(p, d, unknown).status == Status::Pass);
+
+  // memory bandwidth
+  BandwidthResult b;
+  b.bytes = 1 << 30;
+  b.reps = 20;
+  b.copy_gbps = 850;
+  EXPECT(eval_mem_bandwidth(b, d, 9501).status == Status::Pass);
+  b.copy_gbps = 450;
+  EXPECT(eval_mem_bandwidth(b, d, 9501).status == Status::Warn);
+  b.copy_gbps = 300;
+  EXPECT(eval_mem_bandwidth(b, d, 9501).status == Status::Fail);
+  DeviceInfo nospec = d;
+  nospec.max_mem_mhz = -1;
+  EXPECT(eval_mem_bandwidth(b, nospec, -1).status == Status::Info);
+
+  // FP32: peak at 1800 MHz = 82 * 128 * 2 * 1.8e9 = 37.8 TFLOPS
+  FlopsResult f;
+  f.launches = 40;
+  f.ms_per_launch = 25;
+  f.tflops = 34.0;
+  EXPECT(eval_fp32(f, d, 1800).status == Status::Pass);
+  f.tflops = 20.0;
+  EXPECT(eval_fp32(f, d, 1800).status == Status::Warn);
+  f.tflops = 5.0;
+  EXPECT(eval_fp32(f, d, 1800).status == Status::Fail);
+  EXPECT(eval_fp32(f, d, -1).status == Status::Info);
+  DeviceInfo g5050 = d;
+  g5050.sm_count = 20;
+  g5050.cc_major = 12;
+  g5050.cc_minor = 0;
+  FlopsResult real = f;
+  real.tflops = 13.83;
+  CheckResult over = eval_fp32(real, g5050, 2233);
+  EXPECT(over.status == Status::Pass);
+  EXPECT(over.summary.find("121%") == std::string::npos);
+  EXPECT(!over.notes.empty());
+  EXPECT(eval_fp32(real, g5050, 2775).status == Status::Pass);  // 97% at the real boost clock
+  std::vector<TelemetrySample> clk(5);
+  int mhz[5] = {1365, 2775, 2775, 2737, 2775};
+  for (int i = 0; i < 5; ++i) {
+    clk[(size_t)i].sm_mhz = mhz[i];
+    clk[(size_t)i].util_pct = 100;
+  }
+  EXPECT(median_loaded(clk, &TelemetrySample::sm_mhz) == 2775.0);
+}
+
+static void test_mem_error_counters() {
+  ErrorCounters geforce;
+  EXPECT(eval_mem_errors(geforce, true).status == Status::Skip);
+  EXPECT(eval_mem_errors(geforce, false).status == Status::Skip);
+  ErrorCounters ecc;
+  ecc.ecc_supported = ecc.ecc_enabled = true;
+  ecc.ecc_corr_aggregate = 3;
+  ecc.ecc_uncorr_aggregate = 0;
+  ecc.ecc_corr_volatile = 0;
+  ecc.ecc_uncorr_volatile = 0;
+  EXPECT(eval_mem_errors(ecc, true).status == Status::Pass);
+  ErrorCounters dbe = ecc;
+  dbe.ecc_uncorr_aggregate = 2;
+  EXPECT(eval_mem_errors(dbe, true).status == Status::Fail);
+  ErrorCounters ret = ecc;
+  ret.retired_supported = true;
+  ret.retired_sbe = 1;
+  ret.retired_dbe = 0;
+  ret.retired_pending = 0;
+  EXPECT(eval_mem_errors(ret, true).status == Status::Warn);
+  ErrorCounters remap = ecc;
+  remap.remap_supported = true;
+  remap.remap_corr = 0;
+  remap.remap_unc = 0;
+  remap.remap_pending = 1;
+  remap.remap_failure = 0;
+  EXPECT(eval_mem_errors(remap, true).status == Status::Fail);
+
+  ErrorCounters before, after;
+  before.pcie_replay = 100;
+  after.pcie_replay = 100;
+  EventLogScan none;
+  none.supported = none.ok = true;
+  EXPECT(eval_run_errors(before, after, true, none, true).status == Status::Pass);
+  after.pcie_replay = 130;
+  EXPECT(eval_run_errors(before, after, true, none, true).status == Status::Warn);
+  EventLogScan tdr = none;
+  tdr.tdr_count = 1;
+  EXPECT(eval_run_errors(before, before, true, tdr, true).status == Status::Fail);
+  EXPECT(eval_run_errors(before, after, false, none, false).status == Status::Skip);
+}
+
+static std::vector<TelemetrySample> synth_soak(bool throttle, bool rising) {
+  std::vector<TelemetrySample> v;
+  for (int i = 0; i < 120; ++i) {
+    TelemetrySample s;
+    s.t = i * 0.5;
+    s.util_pct = 100;
+    s.temp_c = rising ? 40 + i / 3 : (i < 40 ? 40 + i : 79);
+    s.sm_mhz = throttle && i > 60 ? 1400 : 1900;
+    s.power_w = 300;
+    s.fan_pct = throttle ? 100 : 60;
+    s.reasons = reason::SwPowerCap;
+    if (throttle && i > 60) s.reasons |= reason::SwThermal;
+    v.push_back(s);
+  }
+  return v;
+}
+
+static void test_soak() {
+  DeviceInfo d = sample_device();
+  SoakRun run;
+  run.requested_s = 60;
+  run.ran_s = 60;
+  run.steps = 2000;
+  run.avg_step_ms = 30;
+  run.max_temp_limit = 91;
+  run.hot_checks = 6;
+  run.hot_values = 1000;
+  SoakStats calm = summarize_soak(synth_soak(false, false));
+  EXPECT_EQ(calm.loaded_samples, 120);
+  EXPECT_EQ(calm.temp_max, 79);
+  EXPECT(calm.frac_power_cap > 0.99);
+  EXPECT(calm.frac_thermal < 0.01);
+  EXPECT(!calm.temp_rising);
+  EXPECT(eval_soak(calm, run, d, true).status == Status::Pass);
+
+  SoakStats hot = summarize_soak(synth_soak(true, false));
+  EXPECT(hot.frac_thermal > 0.45);
+  EXPECT(hot.sm_last < 0.85 * hot.sm_first);
+  CheckResult hr = eval_soak(hot, run, d, true);
+  EXPECT(hr.status == Status::Warn);
+  bool fan_note = false;
+  for (const auto& n : hr.notes) fan_note |= n.find("full speed") != std::string::npos;
+  EXPECT(fan_note);
+
+  SoakStats rising = summarize_soak(synth_soak(false, true));
+  EXPECT(rising.temp_rising);
+
+  SoakRun bad = run;
+  bad.hot_mismatches = 3;
+  bad.hot_bad_smids = {5};
+  EXPECT(eval_soak(calm, bad, d, true).status == Status::Fail);
+  SoakRun aborted = run;
+  aborted.aborted_temp = true;
+  EXPECT(eval_soak(calm, aborted, d, true).status == Status::Warn);
+  EXPECT(eval_soak(SoakStats(), run, d, false).status == Status::Info);
+
+  std::vector<TelemetrySample> real;
+  for (int i = 0; i < 120; ++i) {
+    TelemetrySample s;
+    s.t = i * 0.5;
+    s.util_pct = 100;
+    bool slow = i >= 7 && i < 38;
+    s.sm_mhz = i < 7 ? 1492 : (slow ? 1365 : 2775);
+    s.power_w = slow ? 16 : 55;
+    s.temp_c = slow ? 58 : 71;
+    s.reasons = 0x400;  // reliability limit: what the RTX 5050 Laptop reported throughout
+    real.push_back(s);
+  }
+  SoakStats rs = summarize_soak(real);
+  EXPECT(rs.frac_reliability > 0.99);
+  EXPECT(calm.frac_reliability == 0.0);
+  bool rel_fact = false;
+  for (const auto& f : eval_soak(rs, run, d, true).facts)
+    if (f.label == "Time at the reliability limit") rel_fact = f.value.find("100%") == 0;
+  EXPECT(rel_fact);
+  for (const auto& f : eval_soak(calm, run, d, true).facts) EXPECT(f.label != "Time at the reliability limit");
+  EXPECT(rs.slow_seconds > 15 && rs.slow_seconds < 21);
+  EXPECT(std::fabs(rs.fast_clock - 2775) < 1);
+  CheckResult rsc = eval_soak(rs, run, d, true);
+  EXPECT(rsc.status == Status::Pass);  // a third of the run: explained in a note, not a warning
+  EXPECT(!rsc.notes.empty() && rsc.notes[0].find("power-saving") != std::string::npos);
+  SoakRun batt = run;
+  batt.on_battery = true;
+  EXPECT(eval_soak(rs, batt, d, true).notes[0].find("battery") != std::string::npos);
+  std::vector<TelemetrySample> mostly_slow = real;
+  for (size_t i = 0; i < 100; ++i) mostly_slow[i].sm_mhz = 1365, mostly_slow[i].power_w = 16;
+  EXPECT(eval_soak(summarize_soak(mostly_slow), run, d, true).status == Status::Warn);
+  EXPECT(summarize_soak(synth_soak(true, false)).slow_seconds < 0.01);  // thermal throttling is not "power saving"
+
+  // idle samples are ignored
+  std::vector<TelemetrySample> mixed = synth_soak(false, false);
+  mixed[0].util_pct = 0;
+  mixed[0].reasons = reason::GpuIdle;
+  EXPECT_EQ(summarize_soak(mixed).loaded_samples, 119);
+}
+
+static void test_power_source() {
+  EXPECT(eval_power_source(PowerSource::AC, PowerSource::AC, false, true).status == Status::Pass);
+  EXPECT(eval_power_source(PowerSource::Battery, PowerSource::Battery, true, true).status == Status::Warn);
+  CheckResult mid = eval_power_source(PowerSource::AC, PowerSource::AC, true, true);
+  EXPECT(mid.status == Status::Warn);
+  EXPECT(mid.summary.find("part of") != std::string::npos);
+  EXPECT(eval_power_source(PowerSource::Desktop, PowerSource::Desktop, false, false).status == Status::Skip);
+}
+
+static void test_verdict() {
+  std::vector<CheckResult> c(3);
+  c[0].status = Status::Pass;
+  c[1].status = Status::Skip;
+  c[2].status = Status::Info;
+  std::string text;
+  EXPECT(combine_verdict(c, text, false, false, false) == Status::Pass);
+  c[1].status = Status::Warn;
+  EXPECT(combine_verdict(c, text, false, false, false) == Status::Warn);
+  c[2].status = Status::Error;
+  EXPECT(combine_verdict(c, text, false, false, false) == Status::Error);
+  c[0].status = Status::Fail;
+  EXPECT(combine_verdict(c, text, true, true, false) == Status::Fail);
+  EXPECT(text.find("simulated") != std::string::npos);
+  EXPECT_EQ(verdict_word(Status::Warn), std::string("Needs a look"));
+  EXPECT(text.find("fault-injection") != std::string::npos);
+}
+
+static void test_event_xml() {
+  const char* nv =
+      "<Event xmlns='http://schemas.microsoft.com/win/2004/08/events/event'><System><Provider Name='nvlddmkm'/>"
+      "<EventID Qualifiers='49322'>13</EventID><Level>2</Level><TimeCreated SystemTime='2026-11-20T15:44:01.1234567Z'/>"
+      "<Channel>System</Channel></System><EventData><Data>\\Device\\Video3</Data>"
+      "<Data>Graphics SM Warp Exception on (GPC 1, TPC 0, SM 0): Misaligned Address &amp; more</Data>"
+      "<Data/><Binary>00000000</Binary></EventData></Event>";
+  DriverEvent e;
+  EXPECT(parse_event_xml(nv, e));
+  EXPECT_EQ(e.provider, std::string("nvlddmkm"));
+  EXPECT_EQ(e.event_id, 13);
+  EXPECT_EQ(e.time_utc, std::string("2026-11-20 15:44:01 UTC"));
+  EXPECT(e.message.find("Misaligned Address & more") != std::string::npos);
+  EXPECT(e.message.find("\\Device\\Video3 | ") == 0);
+
+  const char* tdr =
+      "<Event><System><Provider Name=\"Display\"/><EventID>4101</EventID>"
+      "<TimeCreated SystemTime=\"2026-11-21T08:00:00.000Z\"/></System><EventData><Data>nvlddmkm</Data><Data></Data>"
+      "</EventData></Event>";
+  DriverEvent t;
+  EXPECT(parse_event_xml(tdr, t));
+  EXPECT_EQ(t.event_id, 4101);
+  EXPECT(t.message.find("TDR") != std::string::npos);
+  EXPECT(!parse_event_xml("<Event><System></System></Event>", t));
+
+  EventLogScan scan;
+  std::vector<DriverEvent> evs = {e, e, t};
+  evs[1].event_id = 153;
+  evs[1].time_utc = "2026-11-22 10:00:00 UTC";
+  tally_events(evs, scan);
+  EXPECT_EQ(scan.nvlddmkm_count, 2);
+  EXPECT_EQ(scan.tdr_count, 1);
+  EXPECT_EQ(scan.recent.front().time_utc, std::string("2026-11-22 10:00:00 UTC"));
+  EXPECT_EQ(scan.nvlddmkm_by_id.size(), (size_t)2);
+  scan.supported = scan.ok = true;
+  scan.window_hours = 720;
+  EXPECT(eval_event_history(scan).status == Status::Warn);
+  EXPECT_EQ(xml_unescape("a&lt;b&gt;c&quot;&#65;&#x42;&unknown;"), std::string("a<b>c\"AB&unknown;"));
+}
+
+static void test_escaping_and_reports() {
+  EXPECT_EQ(json_escape("a\"b\\c\n<\x01"), std::string("a\\\"b\\\\c\\n\\u003c\\u0001"));
+  EXPECT_EQ(html_escape("<a href='x'>&\"</a>"), std::string("&lt;a href=&#39;x&#39;&gt;&amp;&quot;&lt;/a&gt;"));
+  EXPECT_EQ(describe_reasons(-1), std::string(""));
+  EXPECT_EQ(describe_reasons(0), std::string("none"));
+  EXPECT_EQ(describe_reasons(reason::SwPowerCap | reason::HwThermal), std::string("power cap, thermal"));
+  // R615+ reasons by name (0x400 is what the RTX 5050 Laptop reports at full boost); unknown bits stay raw.
+  EXPECT_EQ(describe_reasons(0x400), std::string("reliability limit"));
+  EXPECT_EQ(describe_reasons(0x404), std::string("power cap, reliability limit"));
+  EXPECT_EQ(describe_reasons(0x200), std::string("board limit"));
+  EXPECT_EQ(describe_reasons(0x1400), std::string("reliability limit, other (0x1000)"));
+
+  Report rep;
+  rep.dev = sample_device();
+  rep.dev.name = "<script>alert(1)</script> GPU";
+  rep.started_at = "2026-11-27 00:00:00";
+  CheckResult c;
+  c.id = "x";
+  c.title = "T & <b>";
+  c.status = Status::Warn;
+  c.summary = "\"quoted\"";
+  c.notes.push_back("</script><script>alert(2)</script>");
+  rep.checks.push_back(c);
+  TelemetrySample s;
+  s.t = 1;
+  s.temp_c = 50;
+  rep.soak.push_back(s);
+  TelemetrySample s2 = s;  // samples 0.5 s apart must not share a time label
+  s2.t = 1.5;
+  rep.soak.push_back(s2);
+  CheckResult info;  // an INFO check is counted as information, not as skipped
+  info.id = "power_limit";
+  info.status = Status::Info;
+  rep.checks.push_back(info);
+  std::string html = render_html(rep);
+  EXPECT(html.find("<script>alert") == std::string::npos);
+  EXPECT(html.find("&lt;script&gt;alert(1)") != std::string::npos);
+  EXPECT(html.find("<td>0:01.0</td>") != std::string::npos);
+  EXPECT(html.find("<td>0:01.5</td>") != std::string::npos);
+  EXPECT(html.find("1 for information") != std::string::npos);
+  EXPECT(html.find("skipped") == std::string::npos);
+  std::string json = render_json(rep);
+  EXPECT(json.find("</script>") == std::string::npos);
+  EXPECT(json.find("\"sm_mhz\":null") != std::string::npos);
+}
+
+static void test_options() {
+  auto parse = [](std::vector<const char*> args, Options& o, std::string& err) {
+    std::vector<char*> argv;
+    argv.push_back((char*)"gpu-checkup");
+    for (auto a : args) argv.push_back((char*)a);
+    return parse_options((int)argv.size(), argv.data(), o, err);
+  };
+  Options o;
+  std::string err;
+  EXPECT(parse({}, o, err));
+  EXPECT_EQ(o.soak_seconds, 60);
+  Options f;
+  EXPECT(parse({"--full", "--device", "1", "--skip", "pcie,soak", "--seed", "7"}, f, err));
+  EXPECT_EQ(f.soak_seconds, 600);
+  EXPECT_EQ(f.device, 1);
+  EXPECT_EQ(f.skip.size(), (size_t)2);
+  EXPECT(f.seed_set && f.seed == 7u);
+  Options s;
+  EXPECT(parse({"--full", "--soak", "30"}, s, err));
+  EXPECT_EQ(s.soak_seconds, 30);
+  Options bad;
+  EXPECT(!parse({"--skip", "nope"}, bad, err));
+  Options bad2;
+  EXPECT(!parse({"--vram-pct", "99"}, bad2, err));
+  Options bad3;
+  EXPECT(!parse({"--sim-faults", "thermal"}, bad3, err));
+  Options bad4;
+  EXPECT(!parse({"--device"}, bad4, err));
+  Options bad5;
+  EXPECT(!parse({"--frobnicate"}, bad5, err));
+}
+
+int main() {
+  struct {
+    const char* name;
+    void (*fn)();
+  } tests[] = {
+      {"patterns", test_patterns},
+      {"verify word logic", test_verify_word_logic},
+      {"FMA exactness math", test_fma_exactness_math},
+      {"tensor exactness math", test_tensor_math},
+      {"simulated VRAM + fault injection", test_sim_vram_fault_injection},
+      {"simulated compute faults", test_sim_compute_faults},
+      {"thresholds", test_thresholds},
+      {"memory error counters", test_mem_error_counters},
+      {"heat test", test_soak},
+      {"power source", test_power_source},
+      {"verdict", test_verdict},
+      {"event log XML", test_event_xml},
+      {"escaping and reports", test_escaping_and_reports},
+      {"options", test_options},
+  };
+  for (const auto& t : tests) {
+    int before = g_fail;
+    t.fn();
+    std::printf("%s %s\n", g_fail == before ? "ok  " : "FAIL", t.name);
+  }
+  std::printf("\n%d checks passed, %d failed\n", g_pass, g_fail);
+  return g_fail ? 1 : 0;
+}

@@ -1,0 +1,228 @@
+# gpu-checkup
+
+A health checkup for NVIDIA GPUs on Windows, desktop or laptop. One command runs a little over a minute of tests: hand-written CUDA kernels, live telemetry from the driver, and the Windows driver error log. You get PASS / WARN / FAIL for each check and an HTML report you can open and share.
+
+It answers one question: **is this card healthy, and does it perform the way this model should?** That matters most when you buy a used or ex-mining card, rent a cloud GPU, or chase random crashes.
+
+## A real run: RTX 5050 Laptop GPU
+
+![Report header from a real RTX 5050 Laptop GPU. The fans spin at a speed set by the 71 °C heat-test peak, and the light shows the verdict.](docs/real/rtx5050-laptop_hero.gif)
+
+A one-minute checkup on a real laptop (Windows 11, driver 621.24, CUDA 13.5, 27 Nov 2026), plugged in:
+
+| | Result |
+|---|---|
+| Verdict | **Healthy**: 11 passed, 0 warnings, 0 failed |
+| VRAM | No errors in 6.0 GB with 13 patterns, and in 6.6 GB with `--vram-pct 95` |
+| Compute correctness | FP32 and tensor-core results exact on all 20 SMs, cold and in 6 checks at full heat |
+| FP32 throughput | 14.04 TFLOPS, 97% of the peak for its 2820 MHz clock |
+| Memory bandwidth | 307 GB/s of 384 GB/s spec (80%) |
+| PCIe | 26.2 GB/s host to GPU at Gen5 x8, normal for a laptop |
+| Heat test | 71 °C peak at 55 W, no throttling |
+
+Full reports: [quick checkup](https://yashvardhan0505.github.io/gpu-checkup/real/rtx5050-laptop_quick-checkup.html) and [VRAM test at 95%](https://yashvardhan0505.github.io/gpu-checkup/real/rtx5050-laptop_vram95.html). The raw files, including the JSON data, are in [`docs/real/`](docs/real/); the GPU's unique ID was removed before publishing.
+
+<details>
+<summary>Screenshot of the full report</summary>
+
+![Full report from the real RTX 5050 Laptop GPU run](docs/real/rtx5050-laptop_report.png)
+
+</details>
+
+## Fault-detection demo (simulator)
+
+A healthy GPU cannot show what a failing one looks like, so the built-in simulator can plant faults. This is its real output with `--sim-faults thermal,pcie`; the numbers are synthetic:
+
+```
+gpu-checkup 0.1.4  quick (custom) checkup  [SIMULATED GPU]
+GPU 0: Simulated GPU (RTX 3060-class) | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.80 (simulated)
+
+  INFO   GPU details                   Simulated GPU (RTX 3060-class), 12.0 GB, driver 581.80 (simulated)
+  PASS   Power limit                   At default (170 W)
+  SKIP   Memory error counters         Not reported by this GPU (normal for GeForce cards)
+  SKIP   Driver error history          Not scanned in simulation mode
+  WARN   PCIe link & transfer speed    Host->GPU 6.4 GB/s, GPU->host 6.6 GB/s at Gen3 x8
+         - Under load the link ran at Gen3 x8, but this GPU and slot can do Gen4 x16. Common causes: a riser cable, a card that is not fully seated, dirty contacts, or the PCIe setting in the BIOS.
+  PASS   Memory bandwidth              322 GB/s of 360 GB/s spec (89%)
+  PASS   FP32 compute throughput       12.73 TFLOPS, 93% of peak at 1906 MHz
+  PASS   Tensor-core correctness       All 7168 results exact across 28 SMs
+  PASS   FP32 correctness (every SM)   All 28672 results exact across 28 SMs
+  PASS   VRAM integrity                No errors in 128 MB (13 patterns)
+  WARN   Heat test                     The GPU throttled for heat 27% of the time.
+         - The fans were at full speed, so the cooler is not keeping up: dust, dried thermal paste or pads, or poor case airflow are the usual causes.
+         - The card sat at its power limit 37% of the time. That is normal under full load.
+         - The temperature was still climbing at the end (+2.5 C in the last stretch). Run --full for a 10-minute test that reaches a steady temperature.
+         - This test uses an FP32 FMA load plus memory sweeps. Power-virus tests (FurMark, OCCT) can run hotter.
+  PASS   VRAM integrity (hot)          No errors in 128 MB (4 patterns)
+  PASS   Errors during the checkup     No new driver errors or error counters during the checkup
+
+Verdict: WARN  Needs a look. Usable, with 2 warnings to review (simulated GPU).
+Finished in 86 s.
+```
+![Report from the simulator with two planted faults](docs/report-screenshot.png)
+
+Simulator reports: [with warnings](https://yashvardhan0505.github.io/gpu-checkup/sample-report-warnings.html) and [healthy](https://yashvardhan0505.github.io/gpu-checkup/sample-report-healthy.html). All reports are also in [`docs/`](docs/); GitHub shows HTML files as source, so open the links above or download a file and open it in a browser.
+
+## What it checks
+
+| Check | How | Fails or warns when |
+|---|---|---|
+| **VRAM integrity** | CUDA kernels write and verify ~90% of free VRAM with address-in-address, walking 1s/0s, checkerboard, solid and random patterns, using moving inversions (verify P, write ~P, verify ~P). Every error is logged with its offset and the flipped bits. | Any bit is wrong. If almost every error is on one bit of the word, the report points to a single data line or memory chip. |
+| **FP32 correctness (every SM)** | Each thread sums products of small integers stored in floats. Every partial sum stays far below 2^24, so the right answer is exact. Every block does the same work and records its SM id (`%smid`). | Any result differs from the integer reference. The report names the SM, so a faulty SM can be told apart from a faulty card. |
+| **Tensor-core correctness** | WMMA FP16 to FP32 GEMMs on values in [-2, 2], which are exact, compared with an integer reference. Runs on every warp. Needs compute capability 7.0+. | Any element is wrong. |
+| **Heat test** | 60 s (quick) or 10 min (full) of FMA load plus memory sweeps. NVML is sampled every 0.5 s for temperature, clocks, power, fan and throttle reasons. The exactness checks rerun every 10 s while the card is hot. A stretch where the GPU is busy but held at low clocks with no limit reported is reported as a power-saving state, with its length, clock and power. | Thermal or hardware slowdown throttling, peaks near the slowdown temperature, clocks sagging >15%, any wrong result while hot, or a power-saving state for half the test or more. |
+| **VRAM integrity (hot)** | Random and inversion patterns rerun right after the heat test. | Errors that only appear when hot (often worn thermal pads). |
+| **Memory bandwidth** | Vectorised copy kernel, timed for about 0.4 s while NVML reads the memory clock, compared with spec: `2 x memory clock x bus width`. | Below 60% of spec (warn) or 40% (fail). |
+| **FP32 throughput** | FMA kernel, judged **per clock**: measured TFLOPS ÷ (SMs × FP32 lanes × 2 × the measured SM clock). Low clocks and broken silicon are reported separately. | Below 70% of the per-clock peak. |
+| **PCIe link & transfer speed** | Pinned host↔device copies, best of three runs per direction, while NVML reports the link generation and width under load (links drop to a slower mode when idle). | The link runs at a lower generation than the GPU and slot support (desktop: riser, seating, BIOS; laptop: usually power saving), is narrower than x8, or transfers are slow for the link they got. x8 on a chip that reports x16 is treated as normal, because laptops and many x60-class cards are wired with 8 lanes. |
+| **Power limit** | NVML current vs default limit. | Lowered limit on a desktop card, which is common on ex-mining cards. Laptop limits are shown for information: the laptop maker sets them. |
+| **Power source** (laptops) | Windows power status at the start, every few seconds during the heat test, and at the end. | The laptop ran on battery for any part of the checkup, which understates speed and heat. |
+| **Memory error counters** | ECC, retired pages and remapped rows where the GPU reports them (workstation and datacenter cards). | Uncorrectable errors, pending retirements or remaps. |
+| **Driver error history** | Windows System log: `nvlddmkm` errors and display-driver resets (TDR, event 4101) in the last 30 days. | Any found. They count as a warning, because unstable overclocks and game bugs also cause them. |
+| **Errors during the checkup** | The same log and counters, checked again for anything new while the tests ran. PCIe replay counter delta. | New driver errors or ECC errors while under test (fail), or link retransmissions (warn). |
+
+## Build (Windows)
+
+Requirements:
+- An NVIDIA GPU and a current driver.
+- **CUDA Toolkit 11.6 or newer**.
+- **Visual Studio 2019/2022** or the free **Build Tools for Visual Studio**, with the *Desktop development with C++* workload.
+
+```bat
+git clone https://github.com/Yashvardhan0505/gpu-checkup
+cd gpu-checkup
+build.bat            :: builds for the GPU in this PC
+build.bat release    :: builds for every major GPU generation, so you can share the .exe
+```
+
+`build.bat` finds `nvcc` and sets up the MSVC environment itself (via `vswhere`), so it works from a normal Command Prompt. CMake also works: `cmake -B build && cmake --build build --config Release`.
+
+## Use
+
+```bat
+build\gpu-checkup.exe            :: quick checkup, a little over a minute
+build\gpu-checkup.exe --full     :: 10-minute heat test and 3 VRAM passes (use this before buying a used card)
+build\gpu-checkup.exe --list     :: list GPUs
+build\gpu-checkup.exe --device 1 :: test the second GPU
+build\gpu-checkup.exe --help
+```
+
+You can also double-click the exe. When it finishes it opens the HTML report and waits for Enter. Reports are saved as `gpu-checkup_<gpu>_<time>.html` and `.json` in the current folder (change it with `--out`). Close games and other GPU programs first. Ctrl+C stops early and still writes a report.
+
+Exit codes: `0` healthy or warnings, `1` a check failed, `2` bad arguments, `3` the GPU could not be tested or a test could not finish.
+
+## Laptops
+
+Laptop GPUs are detected from the name ("Laptop GPU", "Max-Q", "Mobile") and judged by laptop rules:
+
+- **PCIe x8 is normal.** NVML reports the chip's 16 lanes, but laptops usually wire the GPU with 8. Gen5 x8 has the same bandwidth as Gen4 x16: the RTX 5050 test laptop moved 26-27 GB/s host to GPU, 83-85% of the link's theoretical 31.5 GB/s, which is about as close as PCIe gets.
+- **The power limit is the laptop maker's.** It is often far above the driver default (100 W vs 35 W on an RTX 5050 Laptop GPU), and Dynamic Boost moves power between CPU and GPU. That is not an overclock.
+- **Plug in and use the laptop's performance mode.** On battery the GPU runs far below full speed. The tool records the power source and warns if any part of the run was on battery.
+- **Power-saving stretches are reported, not mistaken for throttling.** In one run on the RTX 5050 test laptop, the GPU stayed at about 1.4 GHz and 17 W for the first 19 s of full load before jumping to 2.8 GHz and 54 W, with no power or temperature limit reported. Plugged in, it ran at full speed from the first second, and PCIe transfers were 65% faster.
+- **No fan readings.** Laptop fans are run by the laptop itself, so NVML reports no GPU fans.
+- **"Reliability limit" at full load is the usual boost ceiling.** Newer drivers (R615+) report it when NVIDIA's reliability policy caps the clock. It is separate from the heat and power limits: the RTX 5050 test laptop showed it for the whole heat test at a steady 2820 MHz, with 55 W of a 100 W limit and 71 °C.
+
+## Proving the detectors work
+
+A checker that never fails proves nothing, so the failure paths can be triggered on demand:
+
+```bat
+:: Plant 25 single-bit flips in VRAM after a pattern is written. The VRAM check must report exactly 25.
+build\gpu-checkup.exe --inject-vram-errors 25 --soak 0
+
+:: Lower the power limit (admin prompt), check it is flagged, then restore it.
+nvidia-smi -pl 120
+build\gpu-checkup.exe --skip vram,soak
+nvidia-smi -pl <default watts>
+```
+
+Without a GPU, the simulator runs the whole pipeline. It uses the same per-element test code on the CPU, with synthetic telemetry, and can simulate faults:
+
+```bash
+gpu-checkup --simulate --sim-faults thermal,pcie,compute --soak 60
+gpu-checkup --simulate --sim-faults laptop,battery,powersave --soak 45
+```
+
+Simulated faults: `compute`, `tensor`, `thermal`, `pcie`, `power`, and the laptop cases `laptop`, `battery`, `powersave`.
+
+## How it is built
+
+- **Shared kernel logic.** The pattern generators, verification step, error logging and exact-arithmetic tests live in `src/kernels_common.h` as `__host__ __device__` functions. The CUDA kernels are thin grid-stride wrappers around them, and the simulator and unit tests run the exact same functions on the CPU. That way the detection logic is tested on any machine.
+- **TDR-safe kernels.** On Windows, a GPU that drives a display is reset if one kernel runs about 2 s. Every launch here is milliseconds long: VRAM work is chunked, and the FMA kernels calibrate their iteration count to a ~25-30 ms target.
+- **NVML loaded at run time.** `nvml.dll` is loaded from System32 only (never the current folder), with fallbacks for renamed entry points. There is no link-time dependency, and the tool degrades gracefully when NVML is missing.
+- **Sticky-error handling.** After a CUDA error the backend checks whether the context survived. If it did not, the remaining GPU tests are skipped instead of producing errors that pile on each other.
+- **Report.** A single self-contained HTML file with no external assets. The header shows a drawing of a graphics card whose two fans spin at a speed set by the heat-test peak temperature, with a light in the verdict's color. The drawing is CSS-only (it works without JavaScript and stops for reduced-motion settings); its SVG sources are in `tools/report-art/`. The report has light and dark themes, synced hover crosshairs and keyboard navigation on the heat-test charts, and a data table with every sample. The same data is written as JSON for scripts.
+
+```
+src/
+  kernels_common.h   per-element test logic shared by GPU, simulator and tests
+  backend_cuda.cu    CUDA kernels + backend (VRAM, exactness, bandwidth, PCIe, FP32, heat)
+  backend_sim.cpp    CPU simulator backend (--simulate)
+  telemetry_nvml.cpp NVML, loaded at run time
+  eventlog.cpp       Windows event log scan (nvlddmkm, TDR)
+  checks.cpp         test orchestration and PASS/WARN/FAIL thresholds
+  report.cpp         console, JSON and HTML output
+tests/test_core.cpp  unit tests (no GPU needed)
+tools/               clang type checks of the CUDA and Windows code without the toolkit or Windows
+tools/report-art/    SVG sources of the report's GPU drawing, and the script that embeds them
+```
+
+Development checks that run without a GPU or Windows:
+- `ctest` runs the unit tests, which are also clean under ASan/UBSan.
+- `tools/check_cuda_syntax.sh` type-checks `backend_cuda.cu` in clang's CUDA mode, covering both the device and host passes.
+- `tools/check_windows_syntax.sh` type-checks the Windows-only code (console, NVML loading, event log).
+
+Both scripts use stand-in headers in `tools/`.
+
+## Limits
+
+- A pass means these tests found no faults on this run. It is not a guarantee. Intermittent faults can hide; `--full` and repeat runs help.
+- The VRAM test can only use memory that nothing else is using, and it keeps 10% of that free so Windows does not run short (`--vram-pct`, up to 98). Expect roughly 75-90% of the total: 6.0-6.2 of 7.9 GB on the RTX 5050 test laptop. GPUs spread memory across all their chips, so every chip is still covered. The report shows how much was in use and how much was kept free.
+- GeForce cards do not report ECC, retired pages or memory-junction temperature, so those checks are skipped there.
+- The heat test is an FMA plus memory load. Power-virus tools (FurMark, OCCT) can pull more power.
+- Driver event-log entries cover the whole PC and can come from software problems, so history only warns.
+
+## Validation status
+
+- [x] Unit tests, sanitizer runs and the simulator pass on Linux.
+- [x] `backend_cuda.cu` type-checks in clang CUDA mode for sm_75 and sm_86, and the Windows-only code type-checks against SDK stand-ins.
+- [x] Built with nvcc 13.5 + MSVC 17.14 (Build Tools for Visual Studio 2022) on Windows 11, first try, and run on a real GPU.
+- [x] Fault injection on real hardware: 25 bit flips planted, 25 errors reported, none missed or extra.
+- [ ] Desktop cards and more GPU generations.
+
+Reports for this row are in [`docs/real/`](docs/real/).
+
+| GPU | Driver | Bandwidth (of spec) | FP32 per-clock | Heat peak | Exactness | Fault injection 25/25 |
+|---|---|---|---|---|---|---|
+| RTX 5050 Laptop GPU (sm_120, 20 SMs, 128-bit) | 621.24 | 307 of 384 GB/s (80%) | 97% (14.04 TFLOPS at 2820 MHz) | 71 °C at 55 W | 6.0 GB VRAM (6.6 GB at `--vram-pct 95`), FP32 and tensor cores on all 20 SMs: no errors | 25 of 25 caught |
+
+## Changelog
+
+**0.1.4** — fixes from reviewing a real report:
+- The counts under the verdict no longer call an INFO check "skipped".
+- The memory-bandwidth test runs for about 0.4 s instead of 35 ms, so the memory clock under load is reported again (it went missing in 0.1.1).
+- PCIe speed is the best of three runs per direction, so one slow moment does not set the result.
+- NVIDIA's newer clock-limit reasons are named: `0x400` is the reliability limit (the usual boost ceiling) and `0x200` the board limit. The heat test reports time at the reliability limit.
+- The heat-test data table and chart tooltips show tenths of a second, so samples 0.5 s apart no longer share a time.
+- Report files are named by the start time, matching the report header.
+- New report design: a drawing of the GPU in the header with two spinning fans (faster after a hotter heat test) and a light in the verdict's color, a single strip of key numbers, and DIN-style headings and numbers (Bahnschrift on Windows). Only the report's look changed; the tests did not.
+
+**0.1.3** — laptop reports call the driver's x16 figure the chip's maximum instead of "this slot".
+
+**0.1.2** — the VRAM check shows how much memory was already in use and how much was kept free, and explains partial coverage. Real-hardware results added to the validation table.
+
+**0.1.1** — fixes from the first run on real hardware (RTX 5050 Laptop GPU):
+- PCIe: x8 on a chip that reports x16 is no longer a warning. Laptops and many x60-class cards are wired with 8 lanes. Laptop-specific advice when the link generation is low.
+- FP32 throughput: fixed a per-clock efficiency above 100% (121% on the RTX 5050). The SM clock was averaged over samples taken before the kernel ramped up. It is now the median clock during the timed launches, after a warm-up. Memory bandwidth uses the median memory clock under load the same way.
+- Laptop power limits are reported as the maker's power range instead of "raised (overclocking)".
+- Heat test: detects and reports power-saving stretches (busy GPU, low clocks, no limit reported).
+- New *Power source* check for laptops.
+- Clock-event reason bits the tool does not decode are shown as `other (0x…)` instead of `none`.
+- No more "Fans: 0" on laptops.
+- Simulator: `laptop`, `battery` and `powersave` faults.
+
+**0.1.0** — first release.
+
+## License
+
+MIT
