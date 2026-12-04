@@ -17,7 +17,7 @@ jobs:
     name: Tests (Linux, no GPU)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Install clang
         run: sudo apt-get update && sudo apt-get install -y clang
@@ -57,7 +57,7 @@ jobs:
           test "$code" -eq 1
           ./build/gpu-checkup --simulate --seed 2 --soak 10 --no-pause --no-color --out sim --name again --compare sim/healthy.json
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: simulated-reports
           path: sim/
@@ -67,7 +67,7 @@ jobs:
     name: Strict warnings (clang)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - name: Install clang
         run: sudo apt-get update && sudo apt-get install -y clang
       - name: clang -Wall -Wextra -Wshadow -Wpedantic -Werror
@@ -87,10 +87,10 @@ jobs:
     # tested build: nvcc + MSVC 17.x.
     runs-on: windows-2022
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
 
       - name: Install the CUDA Toolkit
-        uses: Jimver/cuda-toolkit@v0.2.24
+        uses: Jimver/cuda-toolkit@c35baa1a18fd1fc9dcf47c5bd839bf30559c0bc3  # v0.2.24
         with:
           cuda: '12.8.0'
           method: network
@@ -114,7 +114,7 @@ jobs:
           "$h  gpu-checkup.exe" | Out-File -Encoding ascii .\build\gpu-checkup.exe.sha256
           Get-Content .\build\gpu-checkup.exe.sha256
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02  # v4
         with:
           name: gpu-checkup-windows
           path: |

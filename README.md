@@ -51,7 +51,7 @@ Full reports: [quick checkup](https://yashvardhan0505.github.io/gpu-checkup/real
 A healthy GPU cannot show what a failing one looks like, so the built-in simulator can plant faults. This is its real output with `--sim-faults thermal,pcie`; the numbers are synthetic:
 
 ```
-gpu-checkup 0.2.1  quick (custom) checkup  [SIMULATED GPU]
+gpu-checkup 0.2.2  quick (custom) checkup  [SIMULATED GPU]
 GPU 0: Simulated GeForce RTX 3060 | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.80 (simulated)
 
   INFO   GPU details                   Simulated GeForce RTX 3060, 12.0 GB, driver 581.80 (simulated)
@@ -100,7 +100,7 @@ Fakes that also claim more VRAM than they have are caught by the VRAM test: the 
 The simulator shows what a fake looks like with `--sim-faults fake`: a 3060-class chip that calls itself an RTX 3080 Ti.
 
 ```
-gpu-checkup 0.2.1  quick (custom) checkup  [SIMULATED GPU]
+gpu-checkup 0.2.2  quick (custom) checkup  [SIMULATED GPU]
 GPU 0: Simulated GeForce RTX 3080 Ti | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.80 (simulated)
 
   FAIL   Card identity                 Hardware does not match a GeForce RTX 3080 Ti: 28 SMs instead of 80, a 192-bit memory bus instead of 384-bit
@@ -218,6 +218,8 @@ Each [release](https://github.com/Yashvardhan0505/gpu-checkup/releases) has a re
 ```powershell
 Get-FileHash .\gpu-checkup.exe -Algorithm SHA256
 ```
+
+From 0.2.2 on, each release's notes list the SHA-256 of its `.exe`. Earlier:
 
 | Release | SHA-256 of `gpu-checkup.exe` |
 |---|---|
@@ -342,6 +344,12 @@ Reports for this row are in [`docs/real/`](docs/real/).
 | RTX 5050 Laptop GPU (sm_120, 20 SMs, 128-bit) | 621.24 | 307 of 384 GB/s (80%) | 97% (14.04 TFLOPS at 2820 MHz) | 71 °C at 55 W | 6.0 GB VRAM (6.6 GB at `--vram-pct 95`), FP32 and tensor cores on all 20 SMs: no errors | 25 of 25 caught |
 
 ## Changelog
+
+**0.2.2** — security and polish:
+- `--compare` strips control characters from the text it reads out of the earlier report before printing it. A crafted report could otherwise send terminal escape sequences (change the window title, clear the screen, fake console output). The HTML report already escaped this text; a test now feeds a hostile report through both, and a fuzz run of 60,000 corrupted reports found no crash under ASan/UBSan.
+- `--compare`: when the two heat tests ran for very different lengths, their temperatures, power, clocks and fan speeds are shown as changed, not better or worse (a 6-second test is not "cooler" than a 60-second one).
+- CI on every push and pull request: unit tests (also under sanitizers), clang checks of the CUDA and Windows code, a simulated checkup, strict warnings, and the Windows `.exe` built with the CUDA Toolkit and MSVC. Every action is pinned to a commit, and the workflow has read-only access.
+- `checks.cpp` split into one file per area; README download section and "Where it fits"; a form for sharing results from other GPUs.
 
 **0.2.1** — a heat test that loads the GPU like a game:
 - The heat test now keeps the tensor cores, FP32 units and memory busy at the same time, in one kernel whose warps split the three jobs, so it draws close to the GPU's power limit like a demanding game. The old load ran FP32 arithmetic and then a memory copy, one after the other: a real RTX 5050 Laptop drew 56 W of its 100 W limit for 10 minutes and levelled off at 72 °C. GPUs older than Turing, without tensor cores, run FP32 and memory. The hot correctness checks and the safety stop are unchanged.

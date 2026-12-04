@@ -1183,6 +1183,59 @@ static void test_heat_load() {
   EXPECT(back_to_light.better == 0);  // 84 -> 70 C is the load, not a better cooler
 }
 
+static void test_compare_hostile_report() {
+  // Text from the earlier report reaches the console: no control characters
+  // (terminal escape sequences), no UTF-8 C1 controls, at most 200 bytes, and a
+  // UTF-8 character is never cut in two.
+  std::string name = "\x1b]0;PWNED\x07\x1b[2J\x1b[31mRTX\xc2\x9b" "31m \xe2\x82\xac";  // ESC, BEL, CSI, euro sign
+  std::string long_name(199, 'a');
+  long_name += "\xe2\x82\xac";  // euro sign across the 200-byte cap
+  auto report = [](const std::string& gpu) {
+    return "{\"tool\":\"gpu-checkup\",\"version\":\"0.2.1\\u001b[2J\",\"device\":{\"name\":\"" + json_escape(gpu) +
+           "\"},\"checks\":[{\"id\":\"pcie\",\"title\":\"T\\u0007\",\"status\":\"PASS\",\"metrics\":{}}]}";
+  };
+  PreviousRun p;
+  std::string err;
+  EXPECT(parse_previous_run(report(name), p, err));
+  EXPECT_EQ(p.gpu_name, std::string("]0;PWNED[2J[31mRTX31m \xe2\x82\xac"));
+  EXPECT_EQ(p.version, std::string("0.2.1[2J"));
+  EXPECT_EQ(p.checks.size(), (size_t)1);
+  if (!p.checks.empty()) EXPECT_EQ(p.checks[0].title, std::string("T"));
+  PreviousRun q;
+  EXPECT(parse_previous_run(report(long_name), q, err));
+  EXPECT_EQ(q.gpu_name, std::string(199, 'a'));
+  for (char ch : p.gpu_name + p.version) EXPECT((unsigned char)ch >= 0x20 && ch != 0x7F);
+}
+
+static void test_compare_heat_lengths() {
+  // A 6 s heat test against a 60 s one: the lower peak is "changed", not "better".
+  PreviousRun old;
+  std::string err;
+  EXPECT(load_previous_run(GPUCHECK_SOURCE_DIR "/docs/real/rtx5050-laptop_quick-checkup.json", old, err));
+  Report r;
+  r.dev.name = "NVIDIA GeForce RTX 5050 Laptop GPU";
+  r.dev.laptop = true;
+  r.mode = "quick";
+  SoakStats st;
+  st.temp_start = 63;
+  st.temp_max = 64;
+  st.temp_end = 64;
+  st.reason_samples = st.loaded_samples = 10;
+  st.power_avg = 55;
+  st.power_max = 60;
+  st.sm_first = st.sm_last = 2817;
+  SoakRun run;
+  run.requested_s = 6;
+  run.ran_s = 6;
+  r.checks.push_back(eval_soak(st, run, r.dev, true));
+  Comparison c = compare_runs(old, r);
+  bool peak_changed = false, note = false;
+  for (const auto& d : c.deltas) peak_changed |= d.key == "temp_max_c" && d.changed && d.verdict == 0;
+  for (const auto& n : c.notes) note |= n.find("different lengths") != std::string::npos;
+  EXPECT(peak_changed && note);
+  EXPECT(c.better == 0);
+}
+
 static void test_compare_laptop_pcie() {
   // Today's real run against the 27 Nov report: 26.2 -> 17.4 GB/s on a laptop
   // whose PCIe speed ranged from 17.4 to 27.1 in the same mode.
@@ -1444,6 +1497,8 @@ int main() {
       {"compare: power limit", test_compare_power_limit},
       {"heat-test load", test_heat_load},
       {"compare: laptop PCIe", test_compare_laptop_pcie},
+      {"compare: hostile report", test_compare_hostile_report},
+      {"compare: heat-test lengths", test_compare_heat_lengths},
   };
   for (const auto& t : tests) {
     int before = g_fail;

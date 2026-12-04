@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#define GPU_CHECKUP_VERSION "0.2.1"
+#define GPU_CHECKUP_VERSION "0.2.2"
 
 namespace gc {
 
