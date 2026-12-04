@@ -934,6 +934,13 @@ static void test_hotspot() {
   for (int i = 0; i < 50; ++i) warmup[i].hotspot_c = warmup[i].temp_c + 30;
   EXPECT(std::fabs(summarize_soak(warmup).hotspot_gap - 14) < 0.01);
 
+  // A hot spot a degree or two below the edge sensor (they can disagree) is a gap of 0, not "no data".
+  SoakStats below = summarize_soak(with_gap(-2));
+  EXPECT(below.hotspot_gap == 0);
+  CheckResult br = eval_soak(below, run, d, true);
+  EXPECT(has_metric(br, "hotspot_gap_c"));
+  EXPECT(fact_value(br, "Hot spot").find("0 C above") != std::string::npos);
+
   // Poor cooler contact: 32 C above the edge.
   CheckResult bad = eval_soak(summarize_soak(with_gap(32)), run, d, true);
   EXPECT(bad.status == Status::Warn);
@@ -964,6 +971,16 @@ static void test_hotspot() {
   CheckResult mh = eval_soak(summarize_soak(mem), run, d, true);
   EXPECT(mh.status == Status::Warn);
   EXPECT(mh.summary.find("memory reached 104 C") != std::string::npos);
+
+  // Behind another warning, the explanation still follows the gap warning.
+  {
+    SoakRun early = run;
+    early.aborted_temp = early.aborted_hotspot = true;
+    CheckResult er = eval_soak(summarize_soak(with_gap(32)), early, d, true);
+    EXPECT(er.summary.find("Stopped early") == 0);
+    EXPECT(er.notes.size() >= 2 && er.notes[0].find("32 C above") != std::string::npos &&
+           er.notes[1].find("repaste") != std::string::npos);
+  }
 
   // Safety stop on the hot spot.
   SoakRun stopped = run;

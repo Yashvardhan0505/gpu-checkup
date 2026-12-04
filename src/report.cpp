@@ -290,17 +290,17 @@ std::string render_json(const Report& r) {
     j.integer(cmp.same);
     j.key("metrics");
     j.begin_array();
-    for (const auto& d : cmp.deltas) {
+    for (const auto& md : cmp.deltas) {
       j.begin_object();
-      j.kv("check", d.check_id);
-      j.kv("key", d.key);
-      j.kv("label", d.label);
-      j.kv("unit", d.unit);
+      j.kv("check", md.check_id);
+      j.kv("key", md.key);
+      j.kv("label", md.label);
+      j.kv("unit", md.unit);
       j.key("before");
-      j.num(d.before);
+      j.num(md.before);
       j.key("after");
-      j.num(d.after);
-      j.kv("change", d.verdict > 0 ? "better" : d.verdict < 0 ? "worse" : d.changed ? "changed" : "same");
+      j.num(md.after);
+      j.kv("change", md.verdict > 0 ? "better" : md.verdict < 0 ? "worse" : md.changed ? "changed" : "same");
       j.end_object();
     }
     j.end_array();
@@ -548,13 +548,13 @@ std::string render_html(const Report& r) {
     if (!cmp.deltas.empty()) {
       h += "<div class=\"scroll\"><table class=\"data cmp-table\"><thead><tr><th>Measurement</th><th>Before</th>"
            "<th>Now</th><th>Change</th><th></th></tr></thead><tbody>";
-      for (const auto& d : cmp.deltas) {
-        const char* cls = d.verdict > 0 ? "better" : d.verdict < 0 ? "worse" : "same";
-        const char* word = d.verdict > 0 ? "better" : d.verdict < 0 ? "worse" : d.changed ? "changed" : "about the same";
-        h += std::string("<tr class=\"") + cls + "\"><th scope=\"row\">" + html_escape(d.label) + "</th><td>" +
-             html_escape(format_metric_value(d.before, d.unit, d.decimals)) + "</td><td>" +
-             html_escape(format_metric_value(d.after, d.unit, d.decimals)) + "</td><td>" +
-             html_escape(format_metric_change(d)) + "</td><td><span class=\"cmp " + cls + "\">" + word +
+      for (const auto& md : cmp.deltas) {
+        const char* cls = md.verdict > 0 ? "better" : md.verdict < 0 ? "worse" : "same";
+        const char* word = md.verdict > 0 ? "better" : md.verdict < 0 ? "worse" : md.changed ? "changed" : "about the same";
+        h += std::string("<tr class=\"") + cls + "\"><th scope=\"row\">" + html_escape(md.label) + "</th><td>" +
+             html_escape(format_metric_value(md.before, md.unit, md.decimals)) + "</td><td>" +
+             html_escape(format_metric_value(md.after, md.unit, md.decimals)) + "</td><td>" +
+             html_escape(format_metric_change(md)) + "</td><td><span class=\"cmp " + cls + "\">" + word +
              "</span></td></tr>";
       }
       h += "</tbody></table></div>";

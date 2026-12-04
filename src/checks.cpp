@@ -260,7 +260,7 @@ SoakStats summarize_soak(const std::vector<TelemetrySample>& s) {
     std::vector<int> gaps;
     double t_mid = (loaded.front()->t + loaded.back()->t) / 2.0;
     for (const TelemetrySample* x : loaded)
-      if (x->t >= t_mid && x->hotspot_c >= 0 && x->temp_c >= 0) gaps.push_back(x->hotspot_c - x->temp_c);
+      if (x->t >= t_mid && x->hotspot_c >= 0 && x->temp_c >= 0) gaps.push_back(std::max(0, x->hotspot_c - x->temp_c));  // sensors can disagree by a degree
     if (!gaps.empty()) {
       std::sort(gaps.begin(), gaps.end());
       size_t n = gaps.size();
@@ -1035,10 +1035,14 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
   if (st.sm_first > 0 && st.sm_last > 0 && st.sm_last < 0.85 * st.sm_first)
     warns.push_back(fmt("Clocks fell %.0f%% from the start to the end of the test.",
                         (1.0 - st.sm_last / st.sm_first) * 100.0));
-  const bool poor_contact = st.hotspot_gap > kHotspotGapWarnC;
-  if (poor_contact)
+  if (st.hotspot_gap > kHotspotGapWarnC) {
     warns.push_back(fmt("The hot spot ran %.0f C above the GPU temperature (up to %d C is normal).", st.hotspot_gap,
                         kHotspotGapWarnC));
+    // The explanation goes straight after the warning, whether that ends up the summary or a note.
+    warns.push_back("A big gap between the hot spot and the GPU temperature means the cooler is not drawing heat "
+                    "evenly from the chip. Dried or pumped-out thermal paste, or a cooler that sits unevenly, are "
+                    "the usual causes; a repaste usually fixes it.");
+  }
   if (st.hotspot_max >= kHotspotWarnC && !run.aborted_hotspot)
     warns.push_back(fmt("The hot spot reached %d C. NVIDIA GPUs start slowing themselves down a little above "
                         "100 C.", st.hotspot_max));
@@ -1082,10 +1086,6 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
     if (saving) r.summary += fmt("; %s in a power-saving state (see details)", mmss(st.slow_seconds).c_str());
   }
   if (saving) r.notes.insert(r.notes.begin(), saving_note);
-  if (poor_contact)
-    r.notes.insert(r.notes.begin(), "A big gap between the hot spot and the GPU temperature means the cooler is not "
-                                    "drawing heat evenly from the chip. Dried or pumped-out thermal paste, or a "
-                                    "cooler that sits unevenly, are the usual causes; a repaste usually fixes it.");
   if (st.frac_power_cap > 0.05)
     r.notes.push_back(fmt("The card sat at its power limit %s of the time. That is normal under full load.",
                           fmt_pct(st.frac_power_cap).c_str()));

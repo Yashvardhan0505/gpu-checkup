@@ -51,9 +51,9 @@ GPU 0: Simulated GeForce RTX 3060 | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.
   PASS   Tensor-core correctness       All 7168 results exact across 28 SMs
   PASS   FP32 correctness (every SM)   All 28672 results exact across 28 SMs
   PASS   VRAM integrity                No errors in 128 MB (13 patterns)
-  WARN   Heat test                     The GPU throttled for heat 10% of the time.
+  WARN   Heat test                     The GPU throttled for heat 11% of the time.
          - The hot spot reached 101 C. NVIDIA GPUs start slowing themselves down a little above 100 C.
-         - The card sat at its power limit 40% of the time. That is normal under full load.
+         - The card sat at its power limit 39% of the time. That is normal under full load.
          - The temperature was still climbing at the end (+2.7 C in the last stretch). Run --full for a 10-minute test that reaches a steady temperature.
          - This test uses an FP32 FMA load plus memory sweeps. Power-virus tests (FurMark, OCCT) can run hotter.
   PASS   VRAM integrity (hot)          No errors in 128 MB (4 patterns)
@@ -259,20 +259,22 @@ src/
   compare.cpp        --compare: reads an earlier JSON report and works out what changed
   json.cpp           small JSON reader for --compare (no dependencies)
   telemetry_nvml.cpp NVML, loaded at run time
+  nvapi_thermal.cpp  hot spot and memory junction temperature (Windows NVAPI)
   eventlog.cpp       Windows event log scan (nvlddmkm, TDR)
   checks.cpp         test orchestration and PASS/WARN/FAIL thresholds
   report.cpp         console, JSON and HTML output
 tests/test_core.cpp  unit tests (no GPU needed)
-tools/               clang type checks of the CUDA and Windows code without the toolkit or Windows
+tools/               clang type checks of the CUDA and Windows code, and a fake NVIDIA driver for the NVAPI reader
 tools/report-art/    SVG sources of the report's GPU drawing, and the script that embeds them
 ```
 
 Development checks that run without a GPU or Windows:
 - `ctest` runs the unit tests, which are also clean under ASan/UBSan.
 - `tools/check_cuda_syntax.sh` type-checks `backend_cuda.cu` in clang's CUDA mode, covering both the device and host passes.
-- `tools/check_windows_syntax.sh` type-checks the Windows-only code (console, NVML loading, event log).
+- `tools/check_windows_syntax.sh` type-checks the Windows-only code (console, NVML loading, event log, NVAPI sensors).
+- `tools/check_nvapi_reader.sh` runs the Windows hot-spot reader against a fake NVIDIA driver, with sanitizers: each GPU generation's sensor layout, old and new driver structure versions, picking the right GPU of two, sensors that read 0 until the GPU wakes, out-of-range values, and a missing driver.
 
-Both scripts use stand-in headers in `tools/`.
+These scripts use stand-in headers in `tools/`.
 
 ## Limits
 

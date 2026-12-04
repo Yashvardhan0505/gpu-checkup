@@ -181,12 +181,15 @@ void NvapiThermal::open(DeviceInfo& d, int edge_c) {
   std::string raw = fmt("mask 0x%x:", impl_->mask);
   for (int i = 0; i < impl_->count; ++i) raw += fmt(" %.1f", s.temps[i] / 256.0);
   d.thermal_raw = raw;
+  // A sensor reads 0 when it is missing (memory junction on GDDR6) or not awake
+  // yet; keep reading those, as every sample is range-checked. A non-zero value
+  // that fails the range check means the layout is wrong for this GPU: skip it.
   auto value = [&](int idx) { return (idx >= 0 && idx < impl_->count) ? s.temps[idx] / 256.0 : -1.0; };
-  if (l.hotspot_index >= 0 && plausible_hotspot(value(l.hotspot_index), edge_c)) hot_idx_ = l.hotspot_index;
-  // A memory junction reading of 0 is what GPUs without the sensor (GDDR6) report.
-  if (l.mem_index >= 0 && plausible_mem_junction(value(l.mem_index))) mem_idx_ = l.mem_index;
+  double hot = value(l.hotspot_index), mem = value(l.mem_index);
+  if (l.hotspot_index >= 0 && (hot == 0.0 || plausible_hotspot(hot, edge_c))) hot_idx_ = l.hotspot_index;
+  if (l.mem_index >= 0 && (mem == 0.0 || plausible_mem_junction(mem))) mem_idx_ = l.mem_index;
   d.hotspot_sensor = hot_idx_ >= 0;
-  d.mem_junction_sensor = mem_idx_ >= 0;
+  d.mem_junction_sensor = mem_idx_ >= 0 && plausible_mem_junction(mem);
   if (!d.hotspot_sensor)
     d.thermal_note = !l.note.empty() ? l.note
                                       : "The driver's sensor values did not look like a hot-spot temperature, so "

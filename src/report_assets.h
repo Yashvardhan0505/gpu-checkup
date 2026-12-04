@@ -524,8 +524,15 @@ static const char kReportJs1[] = R"JS(
       extras.forEach(function (e) {
         D[e.key].forEach(function (x) { if (x !== null) all.push(x); });
       });
-      var W = Math.max(300, host.clientWidth), H = 176;
+      var W = Math.max(300, host.clientWidth), H = 176;  // H grows when the legend needs a row
       var m = { l: 50, r: 70, t: 28, b: 26 };
+      // A legend that does not fit beside the title gets its own row (rough text widths).
+      var legendW = 0;
+      extras.forEach(function (e) { legendW += 34 + 6.5 * e.label.length; });
+      if (extras.length) legendW += 34 + 6.5 * 3;
+      var legendRow = extras.length && 8.5 * 18 + legendW + 16 > W ? 2 : 1;
+      if (legendRow === 2) { m.t += 20; H += 20; }
+      host.style.height = H + "px";
       var lo = Math.min.apply(null, all), hi = Math.max.apply(null, all);
       if (sp.ref) { lo = Math.min(lo, sp.ref.y); hi = Math.max(hi, sp.ref.y); }
       var span = Math.max(2, sp.minSpan ? sp.minSpan(hi) : 0);
@@ -542,12 +549,12 @@ static const char kReportJs1[] = R"JS(
       mk("text", { x: 0, y: 14, "class": "chart-title" }, svg).textContent =
         (extras.length ? "Temperatures" : sp.title) + " (" + sp.unit + ")";
       if (extras.length) {  // legend, right-aligned on the title row
-        var keys = [{ label: "GPU", cls: "" }].concat(extras), lx = W - m.r + 60;
+        var keys = [{ label: "GPU", cls: "" }].concat(extras), lx = W - m.r + 60, ly = legendRow === 2 ? 34 : 14;
         for (var k = keys.length - 1; k >= 0; k--) {
-          var lt = mk("text", { x: lx, y: 14, "text-anchor": "end", "class": "legend" }, svg);
+          var lt = mk("text", { x: lx, y: ly, "text-anchor": "end", "class": "legend" }, svg);
           lt.textContent = keys[k].label;
           var tw = lt.getComputedTextLength ? lt.getComputedTextLength() : 7 * keys[k].label.length;
-          mk("line", { x1: lx - tw - 22, x2: lx - tw - 6, y1: 10, y2: 10, "class": "g-line " + keys[k].cls }, svg);
+          mk("line", { x1: lx - tw - 22, x2: lx - tw - 6, y1: ly - 4, y2: ly - 4, "class": "g-line " + keys[k].cls }, svg);
           lx -= tw + 34;
         }
       }
