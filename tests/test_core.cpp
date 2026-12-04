@@ -9,6 +9,9 @@
 
 #include "backend.h"
 #include "checks.h"
+#include "compare.h"
+#include "gpu_db.h"
+#include "json.h"
 #include "eventlog.h"
 #include "kernels_common.h"
 #include "options.h"
@@ -704,6 +707,215 @@ static void test_options() {
   EXPECT(!parse({"--device"}, bad4, err));
   Options bad5;
   EXPECT(!parse({"--frobnicate"}, bad5, err));
+  Options cmp;
+  EXPECT(parse({"--compare", "old.json"}, cmp, err));
+  EXPECT_EQ(cmp.compare_path, std::string("old.json"));
+  Options bad6;
+  EXPECT(!parse({"--compare"}, bad6, err));
+}
+
+static void test_gpu_identity() {
+  EXPECT_EQ(normalize_gpu_name("NVIDIA GeForce RTX 3060 Laptop GPU"), std::string("rtx 3060"));
+  EXPECT_EQ(normalize_gpu_name("NVIDIA GeForce RTX 2080 with Max-Q Design"), std::string("rtx 2080"));
+  EXPECT_EQ(normalize_gpu_name("NVIDIA GeForce GTX 1060 6GB"), std::string("gtx 1060"));
+  EXPECT_EQ(normalize_gpu_name("NVIDIA GeForce RTX 4070 Ti SUPER"), std::string("rtx 4070 ti super"));
+  EXPECT(find_gpu_model("NVIDIA GeForce RTX 3050 A Laptop GPU", true) == nullptr);  // an Ada chip, not a 3050
+  EXPECT(find_gpu_model("NVIDIA RTX A4000", false) == nullptr);
+  const GpuModel* lap = find_gpu_model("NVIDIA GeForce RTX 3060 Laptop GPU", true);
+  EXPECT(lap && lap->laptop && lap->variants[0].sms == 30);
+  const GpuModel* desk = find_gpu_model("NVIDIA GeForce RTX 3060", false);
+  EXPECT(desk && !desk->laptop && desk->variants[0].sms == 28);
+  // Every entry is self-consistent.
+  for (const auto& m : gpu_models()) {
+    EXPECT(!m.variants.empty());
+    EXPECT_EQ(normalize_gpu_name(m.key), std::string(m.key));
+    for (const auto& v : m.variants) EXPECT(v.sms > 0 && v.bus_bits >= 64 && v.vram_gb >= 2);
+  }
+  EXPECT(vram_matches_nominal(8518369280ull, 8));   // the real RTX 5050 Laptop GPU
+  EXPECT(!vram_matches_nominal(8518369280ull, 12));
+  EXPECT(!vram_matches_nominal(4ull << 30, 8));
+
+  // The real RTX 5050 Laptop GPU from docs/real/ is genuine.
+  DeviceInfo r5050;
+  r5050.name = "NVIDIA GeForce RTX 5050 Laptop GPU";
+  r5050.laptop = true;
+  r5050.cc_major = 12;
+  r5050.sm_count = 20;
+  r5050.bus_width_bits = 128;
+  r5050.total_mem = 8518369280ull;
+  r5050.max_mem_mhz = 6000;  // laptops are never judged on memory clock
+  EXPECT(eval_identity(r5050).status == Status::Pass);
+
+  DeviceInfo d = sample_device();  // RTX 3090 hardware
+  d.name = "NVIDIA GeForce RTX 3090";
+  CheckResult ok = eval_identity(d);
+  EXPECT(ok.status == Status::Pass);
+  EXPECT(ok.summary.find("genuine GeForce RTX 3090") != std::string::npos);
+  DeviceInfo slow = d;
+  slow.max_mem_mhz = 6000;  // 576 GB/s rated vs 936 reference
+  EXPECT(eval_identity(slow).status == Status::Warn);
+  DeviceInfo gen = d;
+  gen.cc_major = 7;
+  gen.cc_minor = 5;
+  CheckResult g = eval_identity(gen);
+  EXPECT(g.status == Status::Fail);
+  EXPECT(g.summary.find("sm_75") != std::string::npos);
+  DeviceInfo fewer = d;
+  fewer.sm_count = 40;
+  EXPECT(eval_identity(fewer).status == Status::Fail);
+  DeviceInfo near = d;
+  near.sm_count = 80;
+  CheckResult n = eval_identity(near);
+  EXPECT(n.status == Status::Warn);
+  EXPECT(n.summary.find("80 SMs instead of 82") != std::string::npos);
+  DeviceInfo mem = d;
+  mem.total_mem = 12ull << 30;
+  EXPECT(eval_identity(mem).status == Status::Warn);
+  DeviceInfo unknown = d;
+  unknown.name = "Test GPU";
+  EXPECT(eval_identity(unknown).status == Status::Info);
+  // Variants: the 12 GB RTX 2060 has 34 SMs, the 6 GB one 30.
+  DeviceInfo r2060;
+  r2060.name = "NVIDIA GeForce RTX 2060 12GB";
+  r2060.cc_major = 7;
+  r2060.cc_minor = 5;
+  r2060.sm_count = 34;
+  r2060.bus_width_bits = 192;
+  r2060.total_mem = 12ull << 30;
+  EXPECT(eval_identity(r2060).status == Status::Pass);
+  r2060.total_mem = 6ull << 30;
+  EXPECT(eval_identity(r2060).status == Status::Warn);
+}
+
+static void test_json_reader() {
+  JsonValue v;
+  std::string err;
+  EXPECT(json_parse("\xEF\xBB\xBF {\"a\": [1, -2.5e1, true, null, \"x\\u00e9\\ud83d\\ude00\\n\"], \"b\": {}}", v, err));
+  EXPECT(v.is_object());
+  const JsonValue* a = v.get("a");
+  EXPECT(a && a->is_array() && a->arr.size() == 5);
+  if (a && a->arr.size() == 5) {
+    EXPECT(a->arr[1].n == -25.0);
+    EXPECT(a->arr[2].b);
+    EXPECT_EQ(a->arr[4].s, std::string("x\xC3\xA9\xF0\x9F\x98\x80\n"));
+  }
+  EXPECT(v.get("b") && v.get("b")->is_object());
+  EXPECT(v.get("zz") == nullptr);
+  EXPECT_EQ(v.get_num("zz", 7.0), 7.0);
+  EXPECT(!json_parse("{\"a\":1} x", v, err));
+  EXPECT(!json_parse("{\"a\":}", v, err));
+  EXPECT(!json_parse("[1,]", v, err));
+  EXPECT(!json_parse("\"open", v, err));
+  EXPECT(!json_parse("01x", v, err));
+  EXPECT(!json_parse(std::string(100, '[') + std::string(100, ']'), v, err));  // too deep
+  EXPECT(json_parse(std::string(30, '[') + std::string(30, ']'), v, err));
+  // Round trip through the report writer's escaping.
+  EXPECT(json_parse("\"" + json_escape("a\"b\\<\x01>") + "\"", v, err));
+  EXPECT_EQ(v.s, std::string("a\"b\\<\x01>"));
+}
+
+static Report sample_report() {
+  Report rep;
+  rep.dev = sample_device();
+  rep.dev.name = "NVIDIA GeForce RTX 3090";
+  rep.dev.uuid = "GPU-1";
+  rep.mode = "quick";
+  rep.started_at = "2026-12-01 10:00:00";
+  BandwidthResult b;
+  b.copy_gbps = 800;
+  rep.checks.push_back(eval_mem_bandwidth(b, rep.dev, 9751));
+  SoakStats st;
+  st.temp_start = 40;
+  st.temp_max = 70;
+  st.temp_end = 70;
+  st.reason_samples = 10;
+  st.loaded_samples = 10;
+  st.power_avg = 300;
+  st.power_max = 320;
+  st.sm_first = st.sm_last = 1900;
+  st.fan_max = 60;
+  SoakRun run;
+  run.requested_s = 60;
+  run.ran_s = 60;
+  rep.checks.push_back(eval_soak(st, run, rep.dev, true));
+  return rep;
+}
+
+static void test_compare() {
+  // A 0.1.4 report from real hardware: the numbers come back from its facts.
+  PreviousRun old;
+  std::string err;
+  EXPECT(load_previous_run(GPUCHECK_SOURCE_DIR "/docs/real/rtx5050-laptop_quick-checkup.json", old, err));
+  EXPECT_EQ(old.version, std::string("0.1.4"));
+  EXPECT_EQ(old.file, std::string("rtx5050-laptop_quick-checkup.json"));
+  auto value = [&](const char* id, const char* key) {
+    for (const auto& c : old.checks)
+      if (c.id == id)
+        for (const auto& m : c.metrics)
+          if (m.first == key) return m.second;
+    return -999.0;
+  };
+  EXPECT(std::fabs(value("bandwidth", "copy_gbps") - 307) < 0.01);
+  EXPECT(std::fabs(value("fp32", "tflops") - 14.04) < 0.001);
+  EXPECT(std::fabs(value("pcie", "h2d_gbps") - 26.2) < 0.001);
+  EXPECT(std::fabs(value("soak", "temp_max_c") - 71) < 0.01);
+  EXPECT(std::fabs(value("soak", "sm_mhz_end") - 2817) < 0.01);
+  EXPECT(std::fabs(value("soak", "hot_mismatches")) < 0.01);
+  EXPECT(std::fabs(value("vram", "tested_gb") - 6.0) < 0.01);
+  EXPECT(std::fabs(value("vram", "errors")) < 0.01);
+  EXPECT(load_previous_run("/nonexistent/x.json", old, err) == false);
+  PreviousRun bad;
+  EXPECT(!parse_previous_run("{\"tool\":\"other\"}", bad, err));
+  EXPECT(!parse_previous_run("not json", bad, err));
+
+  // A 0.2.0 report compared with itself: nothing changed.
+  Report a = sample_report();
+  PreviousRun prev;
+  EXPECT(parse_previous_run(render_json(a), prev, err));
+  Comparison same = compare_runs(prev, a);
+  EXPECT(same.present && !same.deltas.empty());
+  EXPECT_EQ(same.worse, 0);
+  EXPECT_EQ(same.better, 0);
+  EXPECT(same.status_changes.empty());
+  EXPECT(same.notes.empty());
+
+  // Hotter and slower: worse. Small changes stay "about the same".
+  Report b = sample_report();
+  for (auto& c : b.checks)
+    for (auto& m : c.metrics) {
+      if (m.key == "temp_max_c") m.value = 80;      // +10 C
+      if (m.key == "copy_gbps") m.value = 700;      // -12.5%
+      if (m.key == "power_avg_w") m.value = 200;    // neither better nor worse
+      if (m.key == "fan_max_pct") m.value = 65;     // +5 points, within tolerance
+    }
+  b.checks[0].status = Status::Warn;
+  b.mode = "full";
+  b.dev.uuid = "GPU-2";
+  Comparison c = compare_runs(prev, b);
+  EXPECT_EQ(c.worse, 2);
+  EXPECT_EQ(c.better, 0);
+  EXPECT_EQ(c.status_changes.size(), (size_t)1);
+  EXPECT_EQ(c.notes.size(), (size_t)2);  // different card, different mode
+  for (const auto& d : c.deltas) {
+    if (d.key == "temp_max_c") {
+      EXPECT(d.verdict < 0);
+      EXPECT_EQ(format_metric_change(d), std::string("+10 C"));
+    }
+    if (d.key == "copy_gbps") EXPECT_EQ(format_metric_change(d), std::string("-12%"));
+    if (d.key == "power_avg_w") EXPECT(d.changed && d.verdict == 0);
+    if (d.key == "fan_max_pct") EXPECT(!d.changed);
+  }
+  b.comparison = c;
+  std::string html = render_html(b);
+  EXPECT(html.find("Compared with an earlier run") != std::string::npos);
+  EXPECT(html.find("+10 C") != std::string::npos);
+  std::string json = render_json(b);
+  EXPECT(json.find("\"comparison\":") != std::string::npos);
+  EXPECT(json.find("\"change\":\"worse\"") != std::string::npos);
+  JsonValue jv;
+  EXPECT(json_parse(json, jv, err));  // the writer's output is valid JSON
+  EXPECT(format_metric_value(14.04, "TFLOPS", 2) == "14.04 TFLOPS");
+  EXPECT(format_metric_value(12, "%", 0) == "12%");
 }
 
 int main() {
@@ -725,6 +937,9 @@ int main() {
       {"event log XML", test_event_xml},
       {"escaping and reports", test_escaping_and_reports},
       {"options", test_options},
+      {"card identity", test_gpu_identity},
+      {"JSON reader", test_json_reader},
+      {"compare runs", test_compare},
   };
   for (const auto& t : tests) {
     int before = g_fail;

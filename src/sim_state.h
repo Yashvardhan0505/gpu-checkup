@@ -21,6 +21,7 @@ struct SimFaults {
   bool battery = false;  // the "laptop" runs on battery
   bool laptop = false;   // present the simulated GPU as a laptop GPU
   bool powersave = false;  // first ~20 s of the heat test stuck in a power-saving state
+  bool fake = false;       // the card claims to be a model it is not (rebadged / flashed VBIOS)
 };
 
 struct SimState {
@@ -37,7 +38,7 @@ struct SimState {
 
 SimState& sim_state();
 PowerSource sim_power_source();
-// Parses "compute,thermal,pcie,power,tensor"; returns false on an unknown name.
+// Parses "compute,thermal,pcie,power,tensor,..."; returns false on an unknown name.
 bool sim_set_faults(const std::string& list, std::string& err);
 
 class SimLoad {  // RAII: mark the simulated GPU as busy for a scope

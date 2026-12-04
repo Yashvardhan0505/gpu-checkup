@@ -2,7 +2,7 @@
 
 A health checkup for NVIDIA GPUs on Windows, desktop or laptop. One command runs a little over a minute of tests: hand-written CUDA kernels, live telemetry from the driver, and the Windows driver error log. You get PASS / WARN / FAIL for each check and an HTML report you can open and share.
 
-It answers one question: **is this card healthy, and does it perform the way this model should?** That matters most when you buy a used or ex-mining card, rent a cloud GPU, or chase random crashes.
+It answers one question: **is this card healthy, and does it perform the way this model should?** That matters most when you buy a used or ex-mining card, rent a cloud GPU, or chase random crashes. It also checks that the card **is the model it claims to be**: the chip, SM count, memory bus and VRAM are compared with a table of every GeForce GTX 10 to RTX 50 model, so a cheaper GPU with a renamed VBIOS is caught. Run it again later with `--compare` to see what changed since the last checkup.
 
 ## A real run: RTX 5050 Laptop GPU
 
@@ -34,39 +34,90 @@ Full reports: [quick checkup](https://yashvardhan0505.github.io/gpu-checkup/real
 A healthy GPU cannot show what a failing one looks like, so the built-in simulator can plant faults. This is its real output with `--sim-faults thermal,pcie`; the numbers are synthetic:
 
 ```
-gpu-checkup 0.1.4  quick (custom) checkup  [SIMULATED GPU]
-GPU 0: Simulated GPU (RTX 3060-class) | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.80 (simulated)
+gpu-checkup 0.2.0  quick (custom) checkup  [SIMULATED GPU]
+GPU 0: Simulated GeForce RTX 3060 | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.80 (simulated)
 
-  INFO   GPU details                   Simulated GPU (RTX 3060-class), 12.0 GB, driver 581.80 (simulated)
+  INFO   GPU details                   Simulated GeForce RTX 3060, 12.0 GB, driver 581.80 (simulated)
+  PASS   Card identity                 Hardware matches a genuine GeForce RTX 3060 (28 SMs, 192-bit, 12 GB)
   PASS   Power limit                   At default (170 W)
   SKIP   Memory error counters         Not reported by this GPU (normal for GeForce cards)
   SKIP   Driver error history          Not scanned in simulation mode
   WARN   PCIe link & transfer speed    Host->GPU 6.4 GB/s, GPU->host 6.6 GB/s at Gen3 x8
          - Under load the link ran at Gen3 x8, but this GPU and slot can do Gen4 x16. Common causes: a riser cable, a card that is not fully seated, dirty contacts, or the PCIe setting in the BIOS.
   PASS   Memory bandwidth              322 GB/s of 360 GB/s spec (89%)
-  PASS   FP32 compute throughput       12.73 TFLOPS, 93% of peak at 1906 MHz
+  PASS   FP32 compute throughput       12.73 TFLOPS, 93% of peak at 1909 MHz
   PASS   Tensor-core correctness       All 7168 results exact across 28 SMs
   PASS   FP32 correctness (every SM)   All 28672 results exact across 28 SMs
   PASS   VRAM integrity                No errors in 128 MB (13 patterns)
-  WARN   Heat test                     The GPU throttled for heat 27% of the time.
-         - The fans were at full speed, so the cooler is not keeping up: dust, dried thermal paste or pads, or poor case airflow are the usual causes.
-         - The card sat at its power limit 37% of the time. That is normal under full load.
-         - The temperature was still climbing at the end (+2.5 C in the last stretch). Run --full for a 10-minute test that reaches a steady temperature.
+  WARN   Heat test                     The GPU throttled for heat 3% of the time.
+         - The card sat at its power limit 42% of the time. That is normal under full load.
+         - The temperature was still climbing at the end (+2.9 C in the last stretch). Run --full for a 10-minute test that reaches a steady temperature.
          - This test uses an FP32 FMA load plus memory sweeps. Power-virus tests (FurMark, OCCT) can run hotter.
   PASS   VRAM integrity (hot)          No errors in 128 MB (4 patterns)
   PASS   Errors during the checkup     No new driver errors or error counters during the checkup
 
 Verdict: WARN  Needs a look. Usable, with 2 warnings to review (simulated GPU).
-Finished in 86 s.
+Finished in 65 s.
 ```
 ![Report from the simulator with two planted faults](docs/report-screenshot.png)
 
-Simulator reports: [with warnings](https://yashvardhan0505.github.io/gpu-checkup/sample-report-warnings.html) and [healthy](https://yashvardhan0505.github.io/gpu-checkup/sample-report-healthy.html). All reports are also in [`docs/`](docs/); GitHub shows HTML files as source, so open the links above or download a file and open it in a browser.
+Simulator reports: [with warnings](https://yashvardhan0505.github.io/gpu-checkup/sample-report-warnings.html) (compared with the healthy run), [healthy](https://yashvardhan0505.github.io/gpu-checkup/sample-report-healthy.html) and [a fake card](https://yashvardhan0505.github.io/gpu-checkup/sample-report-fake.html). All reports are also in [`docs/`](docs/); GitHub shows HTML files as source, so open the links above or download a file and open it in a browser.
+
+## Is it a fake?
+
+Fake GPUs sold online are usually an old, cheap chip whose firmware (VBIOS) was edited to show the name of a better card. Windows, GPU-Z's name field and the driver all repeat that name. The chip itself cannot lie about its architecture or how many SMs it has, so the **Card identity** check compares what CUDA reports from the hardware with the model the name claims:
+
+| Finding | Result |
+|---|---|
+| The architecture differs from the model's (for example sm_61 on a card named RTX 3060) | **FAIL**: not the card it claims to be |
+| Far fewer SMs than any version of that model (less than 80%) | **FAIL** |
+| SMs, memory bus or VRAM size match no known version of the model | **WARN**: could be a regional or OEM version missing from the table, or modified firmware |
+| A desktop card whose memory is rated below 85% of the reference card | **WARN**: slower memory type or downclocked VBIOS |
+| Model not in the table (workstation, datacenter, very old cards) | INFO, with the hardware listed for you to compare |
+
+Fakes that also claim more VRAM than they have are caught by the VRAM test: the missing memory aliases onto real memory, and the address-in-address pattern reports it. The table is in [`src/gpu_db.cpp`](src/gpu_db.cpp) and covers models with more than one configuration (RTX 2060 6/12 GB, RTX 3050 8 GB/6 GB/OEM, RTX 3060 12/8 GB, GTX 1060 3/5/6 GB and others). Corrections and additions are welcome.
+
+The simulator shows what a fake looks like with `--sim-faults fake`: a 3060-class chip that calls itself an RTX 3080 Ti.
+
+```
+gpu-checkup 0.2.0  quick (custom) checkup  [SIMULATED GPU]
+GPU 0: Simulated GeForce RTX 3080 Ti | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.80 (simulated)
+
+  FAIL   Card identity                 Hardware does not match a GeForce RTX 3080 Ti: 28 SMs instead of 80, a 192-bit memory bus instead of 384-bit
+         - This chip has far fewer SMs than any GeForce RTX 3080 Ti NVIDIA made (80 or more). The name comes from the card's firmware (VBIOS), which can be edited, so this is most likely a cheaper GPU sold as a GeForce RTX 3080 Ti.
+         - Fake cards often also claim more memory than they have. The VRAM test's address-in-address pattern catches that: the missing memory shows up as address errors.
+  ...
+Verdict: FAIL  Problems found. 1 check failed (simulated GPU).
+```
+
+## Compare runs over time
+
+Every JSON report keeps its measurements, so a later run can be compared with it:
+
+```bat
+build\gpu-checkup.exe --compare gpu-checkup_NVIDIA-GeForce-RTX-3060_20261127-033645.json
+```
+
+The console lists what changed beyond normal run-to-run variation (all measurements with `--verbose`), and the HTML report gets a before/after table. This is the warnings sample above compared with the healthy one:
+
+```
+Compared with sample-report-healthy.json (2026-12-04 02:20:54, quick (custom), gpu-checkup 0.2.0):
+  PCIe host to GPU                      24.6 GB/s -> 6.4 GB/s       -74%       worse
+  PCIe GPU to host                      25.9 GB/s -> 6.6 GB/s       -75%       worse
+  Heat test peak temperature                 68 C -> 85 C           +17 C      worse
+  Heat test peak fan speed                    64% -> 89%            +25 points worse
+  PCIe link & transfer speed: PASS -> WARN
+  Heat test: PASS -> WARN
+Since then: 4 worse, 0 better, 11 about the same (--verbose lists them).
+```
+
+A change counts when it is larger than the measurement normally varies: 5% for bandwidth, FP32 and clocks, 10% for PCIe and power, 3 °C for temperature, 10 points for fan speed, 5 points for time throttled, and any change in an error count. Use it before and after a repaste or new thermal pads, after a driver update, or every few months to see whether a card is wearing out. Reports from 0.1.x work too: their numbers are read back from the report text. The report notes when the two runs were on different GPUs or used different modes (a quick heat test peaks cooler than a full one).
 
 ## What it checks
 
 | Check | How | Fails or warns when |
 |---|---|---|
+| **Card identity** | The architecture, SM count, memory bus width and VRAM size from CUDA, compared with a table of GeForce models and their genuine configurations (see [Is it a fake?](#is-it-a-fake)). | The hardware is not what the name claims (fail), matches no known configuration (warn), or the memory is rated well below the reference card (warn). |
 | **VRAM integrity** | CUDA kernels write and verify ~90% of free VRAM with address-in-address, walking 1s/0s, checkerboard, solid and random patterns, using moving inversions (verify P, write ~P, verify ~P). Every error is logged with its offset and the flipped bits. | Any bit is wrong. If almost every error is on one bit of the word, the report points to a single data line or memory chip. |
 | **FP32 correctness (every SM)** | Each thread sums products of small integers stored in floats. Every partial sum stays far below 2^24, so the right answer is exact. Every block does the same work and records its SM id (`%smid`). | Any result differs from the integer reference. The report names the SM, so a faulty SM can be told apart from a faulty card. |
 | **Tensor-core correctness** | WMMA FP16 to FP32 GEMMs on values in [-2, 2], which are exact, compared with an integer reference. Runs on every warp. Needs compute capability 7.0+. | Any element is wrong. |
@@ -102,6 +153,7 @@ build.bat release    :: builds for every major GPU generation, so you can share 
 ```bat
 build\gpu-checkup.exe            :: quick checkup, a little over a minute
 build\gpu-checkup.exe --full     :: 10-minute heat test and 3 VRAM passes (use this before buying a used card)
+build\gpu-checkup.exe --compare old.json  :: also show what changed since an earlier report
 build\gpu-checkup.exe --list     :: list GPUs
 build\gpu-checkup.exe --device 1 :: test the second GPU
 build\gpu-checkup.exe --help
@@ -143,7 +195,7 @@ gpu-checkup --simulate --sim-faults thermal,pcie,compute --soak 60
 gpu-checkup --simulate --sim-faults laptop,battery,powersave --soak 45
 ```
 
-Simulated faults: `compute`, `tensor`, `thermal`, `pcie`, `power`, and the laptop cases `laptop`, `battery`, `powersave`.
+Simulated faults: `compute`, `tensor`, `thermal`, `pcie`, `power`, `fake` (a card that claims to be a bigger model), and the laptop cases `laptop`, `battery`, `powersave`.
 
 ## How it is built
 
@@ -158,6 +210,9 @@ src/
   kernels_common.h   per-element test logic shared by GPU, simulator and tests
   backend_cuda.cu    CUDA kernels + backend (VRAM, exactness, bandwidth, PCIe, FP32, heat)
   backend_sim.cpp    CPU simulator backend (--simulate)
+  gpu_db.cpp         GeForce models and their genuine configurations (card identity check)
+  compare.cpp        --compare: reads an earlier JSON report and works out what changed
+  json.cpp           small JSON reader for --compare (no dependencies)
   telemetry_nvml.cpp NVML, loaded at run time
   eventlog.cpp       Windows event log scan (nvlddmkm, TDR)
   checks.cpp         test orchestration and PASS/WARN/FAIL thresholds
@@ -189,6 +244,7 @@ Both scripts use stand-in headers in `tools/`.
 - [x] Built with nvcc 13.5 + MSVC 17.14 (Build Tools for Visual Studio 2022) on Windows 11, first try, and run on a real GPU.
 - [x] Fault injection on real hardware: 25 bit flips planted, 25 errors reported, none missed or extra.
 - [ ] Desktop cards and more GPU generations.
+- [ ] 0.2.0 on real hardware. The CUDA backend did not change; the new card identity check and `--compare` are covered by unit tests, sanitizer runs and the simulator, and the identity check passes on the RTX 5050 Laptop GPU values recorded in `docs/real/`.
 
 Reports for this row are in [`docs/real/`](docs/real/).
 
@@ -197,6 +253,12 @@ Reports for this row are in [`docs/real/`](docs/real/).
 | RTX 5050 Laptop GPU (sm_120, 20 SMs, 128-bit) | 621.24 | 307 of 384 GB/s (80%) | 97% (14.04 TFLOPS at 2820 MHz) | 71 °C at 55 W | 6.0 GB VRAM (6.6 GB at `--vram-pct 95`), FP32 and tensor cores on all 20 SMs: no errors | 25 of 25 caught |
 
 ## Changelog
+
+**0.2.0** — is it the card it claims to be, and what changed since last time:
+- New **Card identity** check. The chip's architecture, SM count, memory bus and VRAM are compared with a table of GeForce GTX 10 to RTX 50 desktop and laptop models. A chip from another generation, or with far fewer SMs than any version of the model, fails: that is what a renamed (VBIOS-flashed) fake looks like. Other mismatches, and desktop memory rated well below the reference card, are warnings.
+- New `--compare FILE`: compares this run with an earlier JSON report (0.1.x reports included) and lists what got better or worse beyond normal run-to-run variation, plus checks whose result changed. Shown in the console, as a before/after table in the HTML report and as `comparison` in the JSON.
+- The JSON report has a `metrics` object for each check with its numbers (GB/s, TFLOPS, °C, error counts), for scripts and for `--compare`.
+- Simulator: `fake` fault; the simulated GPU is now called "Simulated GeForce RTX 3060" so it matches the model table. New sample report of a fake card.
 
 **0.1.4** — fixes from reviewing a real report:
 - The counts under the verdict no longer call an INFO check "skipped".

@@ -8,6 +8,7 @@
 
 #include "backend.h"
 #include "checks.h"
+#include "compare.h"
 #include "console.h"
 #include "options.h"
 #include "platform.h"
@@ -59,6 +60,13 @@ int main(int argc, char** argv) {
   if (opt.version) {
     std::printf("gpu-checkup %s\n", GPU_CHECKUP_VERSION);
     return 0;
+  }
+
+  // Load the report to compare with now, so a bad path fails before a minute of testing.
+  PreviousRun previous;
+  if (!opt.compare_path.empty() && !load_previous_run(opt.compare_path, previous, err)) {
+    std::fprintf(stderr, "gpu-checkup: --compare: %s\n", err.c_str());
+    return finish(2, pause);
   }
 
   Console con;
@@ -115,6 +123,10 @@ int main(int argc, char** argv) {
   con.print(con.paint(rep.verdict, std::string("Verdict: ") + status_label(rep.verdict)) + "  " +
             con.bold(verdict_word(rep.verdict)) + ". " + rep.verdict_text + ".");
   con.print(fmt("Finished in %.0f s.", rep.duration_s));
+  if (!opt.compare_path.empty()) {
+    rep.comparison = compare_runs(previous, rep);
+    print_comparison(con, rep.comparison);
+  }
 
   std::string base = opt.name.empty()
                          ? "gpu-checkup_" + sanitize_filename(rep.dev.name) + "_" +

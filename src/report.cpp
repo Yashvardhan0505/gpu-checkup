@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "checks.h"
+#include "compare.h"
 #include "report_assets.h"
 
 namespace gc {
@@ -254,9 +255,66 @@ std::string render_json(const Report& r) {
     j.begin_array();
     for (const auto& n : c.notes) j.str(n);
     j.end_array();
+    j.key("metrics");
+    j.begin_object();
+    for (const auto& m : c.metrics) {
+      j.key(m.key.c_str());
+      j.num(m.value);
+    }
+    j.end_object();
     j.end_object();
   }
   j.end_array();
+
+  if (r.comparison.present) {
+    const Comparison& cmp = r.comparison;
+    j.key("comparison");
+    j.begin_object();
+    j.kv("file", cmp.file);
+    j.kv("before_started_at", cmp.before_started_at);
+    j.kv("before_version", cmp.before_version);
+    j.kv("before_mode", cmp.before_mode);
+    j.kv("before_gpu", cmp.before_gpu);
+    j.kv("before_verdict", cmp.before_verdict);
+    j.key("worse");
+    j.integer(cmp.worse);
+    j.key("better");
+    j.integer(cmp.better);
+    j.key("same");
+    j.integer(cmp.same);
+    j.key("metrics");
+    j.begin_array();
+    for (const auto& d : cmp.deltas) {
+      j.begin_object();
+      j.kv("check", d.check_id);
+      j.kv("key", d.key);
+      j.kv("label", d.label);
+      j.kv("unit", d.unit);
+      j.key("before");
+      j.num(d.before);
+      j.key("after");
+      j.num(d.after);
+      j.kv("change", d.verdict > 0 ? "better" : d.verdict < 0 ? "worse" : d.changed ? "changed" : "same");
+      j.end_object();
+    }
+    j.end_array();
+    j.key("status_changes");
+    j.begin_array();
+    for (const auto& s : cmp.status_changes) {
+      j.begin_object();
+      j.kv("check", s.id);
+      j.kv("title", s.title);
+      j.kv("before", status_label(s.before));
+      j.kv("after", status_label(s.after));
+      j.end_object();
+    }
+    j.end_array();
+    j.key("notes");
+    j.begin_array();
+    for (const auto& n : cmp.notes) j.str(n);
+    j.end_array();
+    j.end_object();
+  }
 
   j.key("heat_test_samples");
   write_samples(j, r.soak);
@@ -447,6 +505,49 @@ std::string render_html(const Report& r) {
     h += "</li>";
   }
   h += "</ul></section>\n";
+
+  // ---- comparison with an earlier run (--compare)
+  if (r.comparison.present) {
+    const Comparison& cmp = r.comparison;
+    h += "<section class=\"card\" id=\"compare\"><h2>Compared with an earlier run</h2>";
+    std::vector<std::string> about;
+    if (!cmp.before_started_at.empty()) about.push_back(cmp.before_started_at);
+    if (!cmp.before_mode.empty()) about.push_back(cmp.before_mode + " checkup");
+    if (!cmp.before_version.empty()) about.push_back("gpu-checkup " + cmp.before_version);
+    if (!cmp.before_verdict.empty()) about.push_back("verdict " + cmp.before_verdict);
+    h += "<p class=\"hint\">" + html_escape((cmp.file.empty() ? std::string("Previous report") : cmp.file) +
+                                         (about.empty() ? std::string() : ": " + join(about, " \xC2\xB7 "))) + "</p>";
+    h += fmt("<p class=\"cmp-counts\"><span class=\"cmp worse\">%d worse</span> \xC2\xB7 "
+             "<span class=\"cmp better\">%d better</span> \xC2\xB7 %d about the same</p>",
+             cmp.worse, cmp.better, cmp.same);
+    if (!cmp.notes.empty()) {
+      h += "<ul class=\"notes\">";
+      for (const auto& n : cmp.notes) h += "<li>" + html_escape(n) + "</li>";
+      h += "</ul>";
+    }
+    if (!cmp.status_changes.empty()) {
+      h += "<ul class=\"cmp-status\">";
+      for (const auto& s : cmp.status_changes)
+        h += "<li><span class=\"check-title\">" + html_escape(s.title) + "</span> " + pill(s.before) +
+             " <span aria-label=\"changed to\">&rarr;</span> " + pill(s.after) + "</li>";
+      h += "</ul>";
+    }
+    if (!cmp.deltas.empty()) {
+      h += "<div class=\"scroll\"><table class=\"data cmp-table\"><thead><tr><th>Measurement</th><th>Before</th>"
+           "<th>Now</th><th>Change</th><th></th></tr></thead><tbody>";
+      for (const auto& d : cmp.deltas) {
+        const char* cls = d.verdict > 0 ? "better" : d.verdict < 0 ? "worse" : "same";
+        const char* word = d.verdict > 0 ? "better" : d.verdict < 0 ? "worse" : d.changed ? "changed" : "about the same";
+        h += std::string("<tr class=\"") + cls + "\"><th scope=\"row\">" + html_escape(d.label) + "</th><td>" +
+             html_escape(format_metric_value(d.before, d.unit, d.decimals)) + "</td><td>" +
+             html_escape(format_metric_value(d.after, d.unit, d.decimals)) + "</td><td>" +
+             html_escape(format_metric_change(d)) + "</td><td><span class=\"cmp " + cls + "\">" + word +
+             "</span></td></tr>";
+      }
+      h += "</tbody></table></div>";
+    }
+    h += "</section>\n";
+  }
 
   // ---- heat-test charts
   if (!r.soak.empty()) {

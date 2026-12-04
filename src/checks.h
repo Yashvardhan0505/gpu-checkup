@@ -104,6 +104,8 @@ struct SoakRun {
 
 // ---- evaluation (pure) ---------------------------------------------------
 CheckResult eval_inventory(const DeviceInfo& d, const std::string& telemetry_status);
+// Does the hardware (architecture, SMs, bus, VRAM) match the model the card's name claims?
+CheckResult eval_identity(const DeviceInfo& d);
 CheckResult eval_power_limit(const DeviceInfo& d);
 CheckResult eval_mem_errors(const ErrorCounters& c, bool have_telemetry);
 CheckResult eval_event_history(const EventLogScan& s);

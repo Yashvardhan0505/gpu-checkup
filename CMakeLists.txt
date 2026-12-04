@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.18)
-project(gpu_checkup VERSION 0.1.0 LANGUAGES CXX)
+project(gpu_checkup VERSION 0.2.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -12,7 +12,10 @@ add_library(gpucheck_core STATIC
   src/backend_sim.cpp
   src/checks.cpp
   src/common.cpp
+  src/compare.cpp
   src/eventlog.cpp
+  src/gpu_db.cpp
+  src/json.cpp
   src/options.cpp
   src/platform.cpp
   src/report.cpp
@@ -63,4 +66,5 @@ target_link_libraries(gpu-checkup PRIVATE gpucheck_core)
 enable_testing()
 add_executable(gpucheck_tests tests/test_core.cpp)
 target_link_libraries(gpucheck_tests PRIVATE gpucheck_core)
+target_compile_definitions(gpucheck_tests PRIVATE GPUCHECK_SOURCE_DIR="${CMAKE_SOURCE_DIR}")
 add_test(NAME core COMMAND gpucheck_tests)

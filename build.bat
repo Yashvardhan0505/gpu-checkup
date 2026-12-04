@@ -40,8 +40,8 @@ echo [build] nvcc %ARCH%
 nvcc -O3 -std=c++17 %ARCH% -Wno-deprecated-gpu-targets ^
   -DGPUCHECK_HAVE_CUDA=1 -DNOMINMAX -DWIN32_LEAN_AND_MEAN -D_CRT_SECURE_NO_WARNINGS ^
   -Xcompiler /std:c++17,/EHsc,/W3,/utf-8 -Isrc ^
-  src\backend_cuda.cu src\backend_common.cpp src\backend_sim.cpp src\checks.cpp src\common.cpp ^
-  src\eventlog.cpp src\main.cpp src\options.cpp src\platform.cpp src\report.cpp ^
+  src\backend_cuda.cu src\backend_common.cpp src\backend_sim.cpp src\checks.cpp src\common.cpp src\compare.cpp ^
+  src\eventlog.cpp src\gpu_db.cpp src\json.cpp src\main.cpp src\options.cpp src\platform.cpp src\report.cpp ^
   src\telemetry.cpp src\telemetry_nvml.cpp src\telemetry_sim.cpp ^
   -o build\gpu-checkup.exe -lwevtapi -lshell32
 if errorlevel 1 (

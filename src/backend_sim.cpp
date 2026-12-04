@@ -43,9 +43,10 @@ bool sim_set_faults(const std::string& list, std::string& err) {
     else if (item == "battery") f.battery = true;
     else if (item == "laptop") f.laptop = true;
     else if (item == "powersave") f.powersave = true;
+    else if (item == "fake") f.fake = true;
     else if (!item.empty()) {
       err = "unknown simulated fault '" + item +
-            "' (use compute,tensor,thermal,pcie,power,battery,laptop,powersave)";
+            "' (use compute,tensor,thermal,pcie,power,battery,laptop,powersave,fake)";
       return false;
     }
     start = end + 1;
@@ -69,7 +70,11 @@ class SimBackend : public Backend {
   bool simulated() const override { return true; }
   int device_count(std::string&) override { return 1; }
   std::string device_name(int) override {
-    return sim_state().faults.laptop ? "Simulated Laptop GPU" : "Simulated GPU (RTX 3060-class)";
+    // The names match the model table (the word "Simulated" is ignored there), so the
+    // identity check passes unless the "fake" fault makes the card claim to be a bigger one.
+    const SimFaults& f = sim_state().faults;
+    if (f.fake) return f.laptop ? "Simulated GeForce RTX 3080 Ti Laptop GPU" : "Simulated GeForce RTX 3080 Ti";
+    return f.laptop ? "Simulated Laptop GPU" : "Simulated GeForce RTX 3060";
   }
 
   bool open(int index, DeviceInfo& d, std::string& err) override {

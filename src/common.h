@@ -8,7 +8,7 @@
 #include <utility>
 #include <vector>
 
-#define GPU_CHECKUP_VERSION "0.1.4"
+#define GPU_CHECKUP_VERSION "0.2.0"
 
 namespace gc {
 
@@ -22,6 +22,18 @@ struct Fact {
   std::string value;
 };
 
+// A number a check measured, kept for comparing runs (--compare) and for scripts.
+struct Metric {
+  std::string key;    // stable id within its check, e.g. "copy_gbps"
+  std::string label;  // "Memory bandwidth"
+  std::string unit;   // "GB/s", "C", "%", "" (a count)
+  double value = 0;
+  int better = 0;          // +1 higher is better, -1 lower is better, 0 neither
+  double tolerance = 0.05; // smaller changes count as "about the same"
+  bool relative = true;    // tolerance is a fraction of the old value, else in `unit`
+  int decimals = 0;        // for display
+};
+
 struct CheckResult {
   std::string id;
   std::string title;
@@ -32,6 +44,7 @@ struct CheckResult {
   double seconds = 0;
   // Optional headline number for the report's summary tiles.
   std::string tile_label, tile_value, tile_sub;
+  std::vector<Metric> metrics;
 };
 
 // One telemetry snapshot. -1 means "not reported by this GPU / driver".
@@ -120,6 +133,31 @@ struct ErrorCounters {
   long long pcie_replay = -1;
 };
 
+// --compare: how this run differs from a previous report.
+struct MetricDelta {
+  std::string check_id, key, label, unit;
+  double before = 0, after = 0;
+  int decimals = 0;
+  bool relative = true;  // show the change in percent
+  int verdict = 0;       // +1 better, -1 worse, 0 about the same (or neither better nor worse)
+  bool changed = false;  // beyond the measurement's normal run-to-run variation
+};
+
+struct StatusChange {
+  std::string id, title;
+  Status before = Status::Skip, after = Status::Skip;
+};
+
+struct Comparison {
+  bool present = false;
+  std::string file;  // file name only, not the folder
+  std::string before_started_at, before_version, before_mode, before_gpu, before_verdict;
+  std::vector<MetricDelta> deltas;
+  std::vector<StatusChange> status_changes;
+  std::vector<std::string> notes;  // e.g. "the previous run was on a different GPU"
+  int worse = 0, better = 0, same = 0;
+};
+
 struct Report {
   std::string tool_version = GPU_CHECKUP_VERSION;
   std::string started_at;     // local time, human readable
@@ -138,6 +176,7 @@ struct Report {
   std::string verdict_text;
   double duration_s = 0;
   std::vector<std::string> tool_notes;  // e.g. "NVML not found"
+  Comparison comparison;
 };
 
 // Where the PC is drawing power from (Windows only; Unknown elsewhere).

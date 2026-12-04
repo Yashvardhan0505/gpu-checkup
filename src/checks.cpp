@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <set>
 #include <stdexcept>
 
+#include "gpu_db.h"
 #include "platform.h"
 #include "sim_state.h"
 
@@ -31,6 +33,20 @@ CheckResult make(const char* id, const char* title) {
   r.id = id;
   r.title = title;
   return r;
+}
+
+void metric(CheckResult& r, const char* key, const char* label, const char* unit, double value, int better,
+            double tolerance, bool relative, int decimals) {
+  Metric m;
+  m.key = key;
+  m.label = label;
+  m.unit = unit;
+  m.value = value;
+  m.better = better;
+  m.tolerance = tolerance;
+  m.relative = relative;
+  m.decimals = decimals;
+  r.metrics.push_back(m);
 }
 
 std::string mmss(double s) {
@@ -382,6 +398,107 @@ CheckResult eval_inventory(const DeviceInfo& d, const std::string& telemetry_sta
   return r;
 }
 
+CheckResult eval_identity(const DeviceInfo& d) {
+  CheckResult r = make("identity", "Card identity");
+  std::string hw = fmt("%d SMs", d.sm_count);
+  if (d.bus_width_bits > 0) hw += fmt(", %d-bit", d.bus_width_bits);
+  hw += ", " + fmt_bytes(d.total_mem);
+  fact(r, "Name the card reports", d.name);
+  fact(r, "Hardware found", fmt_cc(d.cc_major, d.cc_minor) + ", " + hw);
+  const GpuModel* m = find_gpu_model(d.name, d.laptop);
+  if (!m) {
+    r.status = Status::Info;
+    r.summary = "Model not in this tool's list; hardware: " + hw;
+    r.notes.push_back("The list covers GeForce GTX 10 to RTX 50 series cards and laptop GPUs. Compare the hardware "
+                      "above with the maker's specification page for this exact model.");
+    return r;
+  }
+  auto vstr = [](const GpuVariant& v) { return fmt("%d SMs, %d-bit, %d GB", v.sms, v.bus_bits, v.vram_gb); };
+  std::vector<std::string> configs;
+  for (const auto& v : m->variants) {
+    std::string c = vstr(v);
+    if (!contains(configs, c)) configs.push_back(c);
+  }
+  fact(r, "Model", m->display);
+  fact(r, configs.size() > 1 ? "Genuine configurations" : "Genuine configuration",
+       fmt_cc(m->cc_major, m->cc_minor) + ", " + join(configs, "; "));
+  const char* fake_vram_note =
+      "Fake cards often also claim more memory than they have. The VRAM test's address-in-address pattern "
+      "catches that: the missing memory shows up as address errors.";
+
+  if (d.cc_major != m->cc_major || d.cc_minor != m->cc_minor) {
+    r.status = Status::Fail;
+    r.summary = fmt("Reports itself as a %s, but its chip is %s; a genuine one is %s", m->display,
+                    fmt_cc(d.cc_major, d.cc_minor).c_str(), fmt_cc(m->cc_major, m->cc_minor).c_str());
+    r.notes.push_back("The name comes from the card's firmware (VBIOS), which can be edited. The architecture comes "
+                      "from the chip itself and cannot be faked. A chip from a different generation than its name "
+                      "means this is not the card it claims to be: usually an older, cheaper GPU with modified "
+                      "firmware. Do not buy it, or return it.");
+    r.notes.push_back(fake_vram_note);
+    return r;
+  }
+
+  const GpuVariant* match = nullptr;
+  double ref = 0;  // lowest reference bandwidth among the matching configurations
+  for (const auto& v : m->variants) {
+    bool ok = v.sms == d.sm_count && (d.bus_width_bits <= 0 || v.bus_bits == d.bus_width_bits) &&
+              vram_matches_nominal(d.total_mem, v.vram_gb);
+    if (!ok) continue;
+    if (!match) match = &v;
+    if (v.ref_gbps > 0 && (ref <= 0 || v.ref_gbps < ref)) ref = v.ref_gbps;
+  }
+
+  if (match) {
+    r.status = Status::Pass;
+    r.summary = std::string("Hardware matches a genuine ") + m->display + " (" + vstr(*match) + ")";
+    double spec = theoretical_mem_gbps(d);
+    if (!d.laptop && ref > 0) {
+      fact(r, "Reference memory bandwidth", fmt_gbps(ref));
+      if (spec > 0) fact(r, "This card's rated memory bandwidth", fmt_gbps(spec) + " (" + fmt_pct(spec / ref) + ")");
+      if (spec > 0 && spec < 0.85 * ref) {
+        r.status = Status::Warn;
+        r.summary = fmt("Matches a %s, but its memory is rated %s, below the %s of a reference card", m->display,
+                        fmt_gbps(spec).c_str(), fmt_gbps(ref).c_str());
+        r.notes.push_back("The memory is clocked well below the reference card. That points to a slower memory type "
+                          "than the model normally uses, or to modified or downclocked firmware (VBIOS). The memory "
+                          "bandwidth test shows what it actually delivers.");
+      }
+    }
+    return r;
+  }
+
+  // No configuration matches: describe the differences from the closest one.
+  const GpuVariant* c = &m->variants[0];
+  int min_sms = c->sms;
+  for (const auto& v : m->variants) {
+    min_sms = std::min(min_sms, v.sms);
+    int dv = std::abs(v.sms - d.sm_count), dc = std::abs(c->sms - d.sm_count);
+    if (dv < dc || (dv == dc && v.bus_bits == d.bus_width_bits && c->bus_bits != d.bus_width_bits)) c = &v;
+  }
+  std::vector<std::string> diffs;
+  if (d.sm_count != c->sms) diffs.push_back(fmt("%d SMs instead of %d", d.sm_count, c->sms));
+  if (d.bus_width_bits > 0 && d.bus_width_bits != c->bus_bits)
+    diffs.push_back(fmt("a %d-bit memory bus instead of %d-bit", d.bus_width_bits, c->bus_bits));
+  if (!vram_matches_nominal(d.total_mem, c->vram_gb))
+    diffs.push_back(fmt("%s of memory instead of %d GB", fmt_bytes(d.total_mem).c_str(), c->vram_gb));
+  r.summary = std::string("Hardware does not match a ") + m->display + ": " + join(diffs, ", ");
+  if (d.sm_count < 0.8 * min_sms) {
+    r.status = Status::Fail;
+    r.notes.push_back(fmt("This chip has far fewer SMs than any %s NVIDIA made (%d or more). The name comes from the "
+                          "card's firmware (VBIOS), which can be edited, so this is most likely a cheaper GPU sold "
+                          "as a %s.",
+                          m->display, min_sms, m->display));
+  } else {
+    r.status = Status::Warn;
+    r.notes.push_back(std::string("No ") + m->display + " configuration this tool knows matches this hardware. It "
+                      "may be a regional or OEM version missing from the list, or a card whose firmware was changed "
+                      "to show a different name. Compare it with the maker's specification page for this exact "
+                      "model.");
+  }
+  r.notes.push_back(fake_vram_note);
+  return r;
+}
+
 CheckResult eval_power_limit(const DeviceInfo& d) {
   CheckResult r = make("power_limit", "Power limit");
   if (d.power_limit_w <= 0 || d.power_default_w <= 0) {
@@ -560,6 +677,9 @@ CheckResult eval_pcie(const PcieResult& r0, const DeviceInfo& d, const LinkObser
   r.tile_label = "PCIe transfer";
   r.tile_value = fmt_gbps(best);
   r.tile_sub = link.samples > 0 ? link_str(link.max_gen, link.max_width) + " under load" : "best direction";
+  // PCIe speed varies more from run to run than the other measurements.
+  metric(r, "h2d_gbps", "PCIe host to GPU", "GB/s", r0.h2d_gbps, +1, 0.10, true, 1);
+  metric(r, "d2h_gbps", "PCIe GPU to host", "GB/s", r0.d2h_gbps, +1, 0.10, true, 1);
 
   bool degraded_gen = link.samples > 0 && d.pcie_max_gen > 0 && link.max_gen < d.pcie_max_gen;
   bool narrow = link.samples > 0 && d.pcie_max_width > 0 && link.max_width < d.pcie_max_width;
@@ -624,6 +744,7 @@ CheckResult eval_mem_bandwidth(const BandwidthResult& b, const DeviceInfo& d, do
   r.tile_label = "Memory bandwidth";
   r.tile_value = fmt_gbps(b.copy_gbps);
   r.tile_sub = theo > 0 ? fmt_pct(b.copy_gbps / theo) + " of spec" : "copy kernel";
+  metric(r, "copy_gbps", "Memory bandwidth", "GB/s", b.copy_gbps, +1, 0.05, true, 0);
   if (theo <= 0) {
     r.status = Status::Info;
     r.summary = fmt_gbps(b.copy_gbps) + " (spec unknown without NVML)";
@@ -658,6 +779,8 @@ CheckResult eval_fp32(const FlopsResult& f, const DeviceInfo& d, double avg_sm_m
   r.tile_label = "FP32 compute";
   r.tile_value = fmt("%.1f TFLOPS", f.tflops);
   r.tile_sub = "FMA kernel";
+  metric(r, "tflops", "FP32 throughput", "TFLOPS", f.tflops, +1, 0.05, true, 2);
+  if (avg_sm_mhz > 0) metric(r, "sm_mhz", "SM clock (FP32 test)", "MHz", avg_sm_mhz, 0, 0.05, true, 0);
   if (avg_sm_mhz <= 0) {
     r.status = Status::Info;
     r.summary = fmt("%.2f TFLOPS (clock unknown without NVML)", f.tflops);
@@ -703,6 +826,8 @@ CheckResult eval_exact(const ExactResult& x, const DeviceInfo& d, const char* id
   fact(r, "Work units", fmt("%d", x.units));
   fact(r, "SMs covered", d.sm_count > 0 ? fmt("%d of %d", x.sms_seen, d.sm_count) : fmt("%d", x.sms_seen));
   fact(r, "Values checked", fmt("%lld", x.values_checked));
+  metric(r, "mismatches", std::string(id) == "tensor" ? "Tensor-core wrong results" : "FP32 wrong results", "",
+         (double)x.mismatches, -1, 0.5, false, 0);
   if (x.mismatches > 0) {
     std::vector<std::string> sms;
     for (size_t i = 0; i < x.bad_smids.size() && i < 8; ++i) sms.push_back(fmt("%u", x.bad_smids[i]));
@@ -731,6 +856,9 @@ CheckResult eval_vram(const VramRunResult& v, const DeviceInfo& d, bool hot, uns
   fact(r, "Time", fmt("%.1f s", v.seconds));
   for (const auto& f : v.families)
     fact(r, f.family, f.errors ? fmt("%llu errors", f.errors) : std::string("ok"));
+  metric(r, "errors", hot ? "VRAM errors (hot)" : "VRAM errors", "", (double)v.total_errors, -1, 0.5, false, 0);
+  if (!hot && !v.simulated)
+    metric(r, "tested_gb", "VRAM tested", "GB", (double)v.bytes_tested / (double)(1ull << 30), +1, 0.05, true, 1);
   if (!hot) {
     r.tile_label = "VRAM tested";
     r.tile_value = fmt_bytes(v.bytes_tested);
@@ -823,6 +951,13 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
     r.tile_value = fmt("%d \xC2\xB0""C", st.temp_max);
     r.tile_sub = "heat test, " + mmss(run.ran_s);
   }
+  if (st.temp_max >= 0) metric(r, "temp_max_c", "Heat test peak temperature", "C", st.temp_max, -1, 3, false, 0);
+  if (st.sm_last > 0) metric(r, "sm_mhz_end", "Heat test SM clock (last third)", "MHz", st.sm_last, +1, 0.05, true, 0);
+  if (st.power_avg >= 0) metric(r, "power_avg_w", "Heat test average power", "W", st.power_avg, 0, 0.10, true, 0);
+  if (st.fan_max >= 0) metric(r, "fan_max_pct", "Heat test peak fan speed", "%", st.fan_max, -1, 10, false, 0);
+  if (st.reason_samples > 0)
+    metric(r, "thermal_pct", "Heat test time thermally throttled", "%", st.frac_thermal * 100.0, -1, 5, false, 0);
+  metric(r, "hot_mismatches", "Wrong results while hot", "", (double)run.hot_mismatches, -1, 0.5, false, 0);
 
   std::vector<std::string> warns;
   if (run.hot_mismatches > 0) {
@@ -1126,6 +1261,7 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
 
   // ---- configuration
   emit(eval_inventory(d, rep.telemetry_status));
+  emit(eval_identity(d));
   emit(eval_power_limit(d));
   ErrorCounters before;
   if (have_tel) before = tel.counters();

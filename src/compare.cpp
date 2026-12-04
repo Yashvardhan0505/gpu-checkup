@@ -1,0 +1,304 @@
+#include "compare.h"
+
+#include <cmath>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+
+#include "json.h"
+
+namespace gc {
+
+Status status_from_label(const std::string& l) {
+  if (l == "PASS") return Status::Pass;
+  if (l == "WARN") return Status::Warn;
+  if (l == "FAIL") return Status::Fail;
+  if (l == "ERROR") return Status::Error;
+  if (l == "INFO") return Status::Info;
+  return Status::Skip;
+}
+
+namespace {
+
+// Every number in a string, in order: "63 C at start, 71 C max" -> {63, 71}.
+std::vector<double> numbers_in(const std::string& s) {
+  std::vector<double> v;
+  size_t i = 0;
+  while (i < s.size()) {
+    if (s[i] >= '0' && s[i] <= '9') {
+      size_t j = i;
+      while (j < s.size() && ((s[j] >= '0' && s[j] <= '9') || (s[j] == '.' && j + 1 < s.size() && s[j + 1] >= '0' &&
+                                                                s[j + 1] <= '9')))
+        ++j;
+      v.push_back(std::strtod(s.substr(i, j - i).c_str(), nullptr));
+      i = j;
+    } else {
+      ++i;
+    }
+  }
+  return v;
+}
+
+// Reports before 0.2.0 have no "metrics": read the same numbers from the facts.
+void legacy_metrics(const JsonValue& c, PreviousCheck& out) {
+  auto fact = [&](const char* label) -> std::string {
+    const JsonValue* facts = c.get("facts");
+    if (!facts || !facts->is_array()) return "";
+    for (const auto& f : facts->arr)
+      if (f.get_str("label") == label) return f.get_str("value");
+    return "";
+  };
+  auto add_nth = [&](const char* key, const char* label, size_t n) {
+    std::vector<double> v = numbers_in(fact(label));
+    if (v.size() > n) out.metrics.emplace_back(key, v[n]);
+  };
+  const std::string& id = out.id;
+  if (id == "pcie") {
+    add_nth("h2d_gbps", "Host to GPU", 0);
+    add_nth("d2h_gbps", "GPU to host", 0);
+  } else if (id == "bandwidth") {
+    add_nth("copy_gbps", "Measured (copy kernel)", 0);
+  } else if (id == "fp32") {
+    add_nth("tflops", "Measured", 0);
+    add_nth("sm_mhz", "SM clock during test", 0);
+  } else if (id == "tensor" || id == "compute") {
+    if (out.status == Status::Pass) out.metrics.emplace_back("mismatches", 0.0);
+    else add_nth("mismatches", "Wrong results", 0);
+  } else if (id == "vram" || id == "vram_hot") {
+    if (out.status == Status::Pass) out.metrics.emplace_back("errors", 0.0);
+    else if (out.status == Status::Fail) {
+      std::vector<double> v = numbers_in(c.get_str("summary"));
+      if (!v.empty()) out.metrics.emplace_back("errors", v[0]);
+    }
+    std::string tested = fact("Tested");
+    std::vector<double> v = numbers_in(tested);
+    if (id == "vram" && !v.empty()) {
+      size_t unit = tested.find_first_of("GMK");
+      double gb = v[0];
+      if (unit != std::string::npos && tested[unit] == 'M') gb /= 1024.0;
+      if (unit != std::string::npos && tested[unit] == 'K') gb /= 1024.0 * 1024.0;
+      out.metrics.emplace_back("tested_gb", gb);
+    }
+  } else if (id == "soak") {
+    add_nth("temp_max_c", "Temperature", 1);
+    add_nth("sm_mhz_end", "SM clock", 1);
+    add_nth("power_avg_w", "Power", 0);
+    add_nth("fan_max_pct", "Fan (max)", 0);
+    add_nth("thermal_pct", "Time thermally throttled", 0);
+    add_nth("hot_mismatches", "Hot correctness checks", 1);
+  }
+}
+
+const PreviousCheck* find_check(const PreviousRun& p, const std::string& id) {
+  for (const auto& c : p.checks)
+    if (c.id == id) return &c;
+  return nullptr;
+}
+
+bool find_metric(const PreviousCheck& c, const std::string& key, double& v) {
+  for (const auto& m : c.metrics)
+    if (m.first == key) {
+      v = m.second;
+      return true;
+    }
+  return false;
+}
+
+bool judged(Status s) { return s == Status::Pass || s == Status::Warn || s == Status::Fail || s == Status::Error; }
+
+std::string trim_number(double v, int decimals) {
+  if (decimals <= 0) return fmt("%.0f", v);
+  return fmt("%.*f", decimals, v);
+}
+
+}  // namespace
+
+bool parse_previous_run(const std::string& text, PreviousRun& out, std::string& err) {
+  JsonValue root;
+  if (!json_parse(text, root, err)) {
+    err = "not valid JSON (" + err + ")";
+    return false;
+  }
+  if (!root.is_object() || root.get_str("tool") != "gpu-checkup") {
+    err = "not a gpu-checkup JSON report";
+    return false;
+  }
+  out.version = root.get_str("version");
+  out.started_at = root.get_str("started_at");
+  out.mode = root.get_str("mode");
+  out.verdict = root.get_str("verdict");
+  out.simulated = root.get_bool("simulated", false);
+  out.fault_injection = root.get_bool("fault_injection", false);
+  if (const JsonValue* d = root.get("device")) {
+    out.gpu_name = d->get_str("name");
+    out.uuid = d->get_str("uuid");
+  }
+  const JsonValue* checks = root.get("checks");
+  if (!checks || !checks->is_array()) {
+    err = "the report has no checks";
+    return false;
+  }
+  for (const auto& c : checks->arr) {
+    if (!c.is_object()) continue;
+    PreviousCheck pc;
+    pc.id = c.get_str("id");
+    pc.title = c.get_str("title");
+    pc.status = status_from_label(c.get_str("status"));
+    const JsonValue* m = c.get("metrics");
+    if (m && m->is_object()) {
+      for (const auto& kv : m->obj)
+        if (kv.second.is_number()) pc.metrics.emplace_back(kv.first, kv.second.n);
+    } else {
+      legacy_metrics(c, pc);
+    }
+    if (!pc.id.empty()) out.checks.push_back(pc);
+  }
+  return true;
+}
+
+bool load_previous_run(const std::string& path, PreviousRun& out, std::string& err) {
+  std::ifstream f(path, std::ios::binary);
+  if (!f) {
+    err = "could not open " + path;
+    return false;
+  }
+  std::ostringstream ss;
+  ss << f.rdbuf();
+  std::string text = ss.str();
+  if (text.size() > (64u << 20)) {
+    err = path + " is too large to be a gpu-checkup report";
+    return false;
+  }
+  if (!parse_previous_run(text, out, err)) {
+    err = path + ": " + err;
+    return false;
+  }
+  out.file = std::filesystem::path(path).filename().string();
+  return true;
+}
+
+Comparison compare_runs(const PreviousRun& p, const Report& now) {
+  Comparison c;
+  c.present = true;
+  c.file = p.file;
+  c.before_started_at = p.started_at;
+  c.before_version = p.version;
+  c.before_mode = p.mode;
+  c.before_gpu = p.gpu_name;
+  c.before_verdict = p.verdict;
+
+  for (const auto& chk : now.checks) {
+    const PreviousCheck* pc = find_check(p, chk.id);
+    if (!pc) continue;
+    if (judged(chk.status) && judged(pc->status) && chk.status != pc->status) {
+      StatusChange sc;
+      sc.id = chk.id;
+      sc.title = chk.title;
+      sc.before = pc->status;
+      sc.after = chk.status;
+      c.status_changes.push_back(sc);
+    }
+    for (const auto& m : chk.metrics) {
+      double before;
+      if (!find_metric(*pc, m.key, before)) continue;
+      MetricDelta d;
+      d.check_id = chk.id;
+      d.key = m.key;
+      d.label = m.label;
+      d.unit = m.unit;
+      d.before = before;
+      d.after = m.value;
+      d.decimals = m.decimals;
+      d.relative = m.relative;
+      double diff = d.after - d.before;
+      double scale = std::max(std::fabs(d.before), std::fabs(d.after));
+      double allowed = m.relative ? m.tolerance * scale : m.tolerance;
+      d.changed = std::fabs(diff) > allowed && !(m.relative && scale == 0);
+      d.verdict = d.changed ? (diff > 0 ? m.better : -m.better) : 0;
+      if (d.verdict > 0) ++c.better;
+      else if (d.verdict < 0) ++c.worse;
+      else ++c.same;
+      c.deltas.push_back(d);
+    }
+  }
+
+  if (!p.gpu_name.empty() && p.gpu_name != now.dev.name)
+    c.notes.push_back("The previous report is from a different GPU (" + p.gpu_name +
+                      "), so differences are expected.");
+  else if (!p.uuid.empty() && !now.dev.uuid.empty() && p.uuid != "redacted" && p.uuid != now.dev.uuid)
+    c.notes.push_back("Same model, but a different card: the GPU's unique ID differs.");
+  if (!p.mode.empty() && p.mode != now.mode)
+    c.notes.push_back("The previous run was a " + p.mode + " checkup and this one a " + now.mode +
+                      " checkup. Heat-test numbers depend on how long the test runs.");
+  if (p.simulated != now.simulated)
+    c.notes.push_back(p.simulated ? "The previous report came from the simulator."
+                                  : "This run is simulated, but the previous report is from a real GPU.");
+  if (p.fault_injection)
+    c.notes.push_back("The previous run planted VRAM errors on purpose (fault injection), so its error counts are "
+                      "not a health result.");
+  if (c.deltas.empty())
+    c.notes.push_back("The previous report has no measurements in common with this run.");
+  return c;
+}
+
+std::string format_metric_value(double v, const std::string& unit, int decimals) {
+  std::string n = trim_number(v, decimals);
+  if (unit.empty()) return n;
+  if (unit == "%") return n + "%";
+  return n + " " + unit;
+}
+
+std::string format_metric_change(const MetricDelta& d) {
+  double diff = d.after - d.before;
+  if (d.relative && d.before != 0) {
+    double pct = diff / std::fabs(d.before) * 100.0;
+    if (std::fabs(pct) < 0.5) return "0%";
+    return fmt("%+.0f%%", pct);
+  }
+  if (std::fabs(diff) < 0.5 * std::pow(10.0, -d.decimals))
+    return d.unit.empty() ? "0" : d.unit == "%" ? "0 points" : "0 " + d.unit;
+  std::string n = fmt("%+.*f", d.decimals, diff);
+  if (d.unit.empty()) return n;
+  if (d.unit == "%") return n + " points";
+  return n + " " + d.unit;
+}
+
+void print_comparison(Console& con, const Comparison& c) {
+  if (!c.present) return;
+  con.print("");
+  std::string head = "Compared with " + (c.file.empty() ? std::string("the previous run") : c.file);
+  std::vector<std::string> about;
+  if (!c.before_started_at.empty()) about.push_back(c.before_started_at);
+  if (!c.before_mode.empty()) about.push_back(c.before_mode);
+  if (!c.before_version.empty()) about.push_back("gpu-checkup " + c.before_version);
+  if (!about.empty()) head += " (" + join(about, ", ") + ")";
+  con.print(con.bold(head + ":"));
+  for (const auto& n : c.notes) con.print(con.dim("Note: " + n));
+  // Unchanged measurements only with --verbose; the HTML report lists them all.
+  int hidden = 0;
+  for (const auto& d : c.deltas) {
+    if (!d.changed && !con.verbose) {
+      ++hidden;
+      continue;
+    }
+    std::string label = d.label;
+    if (label.size() < 32) label += std::string(32 - label.size(), ' ');
+    std::string from = format_metric_value(d.before, d.unit, d.decimals);
+    std::string to = format_metric_value(d.after, d.unit, d.decimals);
+    std::string line = fmt("  %s %14s -> %-14s %-11s", label.c_str(), from.c_str(), to.c_str(),
+                           format_metric_change(d).c_str());
+    if (d.verdict < 0) line += con.paint(Status::Fail, "worse");
+    else if (d.verdict > 0) line += con.paint(Status::Pass, "better");
+    else line += con.dim(d.changed ? "changed" : "same");
+    con.print(line);
+  }
+  for (const auto& s : c.status_changes)
+    con.print("  " + s.title + ": " + con.paint(s.before, status_label(s.before)) + " -> " +
+              con.paint(s.after, status_label(s.after)));
+  if (hidden && hidden == (int)c.deltas.size()) con.print("  No measurement changed beyond normal run-to-run variation.");
+  con.print(fmt("Since then: %d worse, %d better, %d about the same%s.", c.worse, c.better, c.same,
+                hidden && hidden < (int)c.deltas.size() ? " (--verbose lists them)" : ""));
+}
+
+}  // namespace gc
