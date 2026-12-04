@@ -82,7 +82,10 @@ jobs:
   # simulator mode. The .exe and its SHA-256 are kept as an artifact.
   windows:
     name: Windows build (CUDA)
-    runs-on: windows-latest
+    # windows-2022: Visual Studio 2022, which CUDA 12.x supports (windows-latest has
+    # a newer Visual Studio that nvcc 12.8 rejects). The same compiler as the
+    # tested build: nvcc + MSVC 17.x.
+    runs-on: windows-2022
     steps:
       - uses: actions/checkout@v4
 
