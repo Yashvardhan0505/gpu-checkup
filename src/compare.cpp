@@ -58,6 +58,8 @@ void legacy_metrics(const JsonValue& c, PreviousCheck& out) {
   if (id == "pcie") {
     add_nth("h2d_gbps", "Host to GPU", 0);
     add_nth("d2h_gbps", "GPU to host", 0);
+  } else if (id == "power_limit") {
+    add_nth("power_limit_w", "Current limit", 0);
   } else if (id == "bandwidth") {
     add_nth("copy_gbps", "Measured (copy kernel)", 0);
   } else if (id == "fp32") {
@@ -289,6 +291,19 @@ Comparison compare_runs(const PreviousRun& p, const Report& now) {
                           "laptop has idled for a few minutes.",
                           start->after, start->before, moved > 0 ? "warmer" : "cooler"));
   }
+  // A laptop in a lower power mode (Hybrid GPU mode, quiet profile) is slower across
+  // the board, so say so before anyone reads the drops as a failing GPU.
+  for (const auto& d : c.deltas)
+    if (d.key == "power_limit_w" && d.changed && d.after < d.before)
+      c.notes.push_back(fmt("The GPU's power limit was %.0f W in the earlier run and %.0f W now. %s Results that "
+                            "dropped may come from that rather than from the GPU; run again in the same mode as "
+                            "before to compare.",
+                            d.before, d.after,
+                            now.dev.laptop ? "The laptop is in a lower power mode (Hybrid / Optimus GPU mode, or a "
+                                             "quiet, balanced or battery profile), which also slows transfers and "
+                                             "heavy work."
+                                           : "Someone lowered it (a tuning tool such as MSI Afterburner, or "
+                                             "nvidia-smi), so the card runs slower under heavy load."));
   if (c.deltas.empty())
     c.notes.push_back("The previous report has no measurements in common with this run.");
   return c;

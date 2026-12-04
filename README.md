@@ -105,6 +105,7 @@ The console lists what changed beyond normal run-to-run variation (all measureme
 
 ```
 Compared with sample-report-healthy.json (2026-12-04 02:34:38, quick (custom), gpu-checkup 0.2.0):
+  GPU power limit                             170 W -> 170 W          0%         same
   PCIe host to GPU                        24.2 GB/s -> 6.3 GB/s       -74%       worse
   PCIe GPU to host                        25.8 GB/s -> 6.4 GB/s       -75%       worse
   Memory bandwidth                         324 GB/s -> 322 GB/s       -1%        same
@@ -123,10 +124,10 @@ Compared with sample-report-healthy.json (2026-12-04 02:34:38, quick (custom), g
   VRAM errors (hot)                               0 -> 0              0          same
   PCIe link & transfer speed: PASS -> WARN
   Heat test: PASS -> WARN
-Since then: 5 worse, 0 better, 11 about the same.
+Since then: 5 worse, 0 better, 12 about the same.
 ```
 
-A change counts when it is larger than the measurement normally varies: 5% for bandwidth, FP32 and clocks, 10% for PCIe and power, 3 °C for temperature, 10 points for fan speed, 5 points for time throttled, and any change in an error count. Use it before and after a repaste or new thermal pads, after a driver update, or every few months to see whether a card is wearing out. Reports from 0.1.x work too: their numbers are read back from the report text. The report notes when the two runs were on different GPUs or used different modes (a quick heat test peaks cooler than a full one). It also notes when one heat test started from a much warmer GPU than the other (a warm room, other programs, or a laptop's power mode heating the shared cooler); a peak that moved no further than the starting temperature is then shown as changed, not worse. For the cleanest comparison, let the GPU idle for a few minutes before each run.
+A change counts when it is larger than the measurement normally varies: 5% for bandwidth, FP32 and clocks, 10% for PCIe and power, 3 °C for temperature, 10 points for fan speed, 5 points for time throttled, and any change in an error count. Use it before and after a repaste or new thermal pads, after a driver update, or every few months to see whether a card is wearing out. Reports from 0.1.x work too: their numbers are read back from the report text. The report notes when the two runs were on different GPUs or used different modes (a quick heat test peaks cooler than a full one). When the GPU's power limit is lower than last time, it says so: on a laptop that means a lower power mode (Hybrid / Optimus GPU mode, or a quiet or battery profile), which slows transfers and heavy work too, so drops are not read as a failing GPU. It also notes when one heat test started from a much warmer GPU than the other (a warm room, other programs, or a laptop's power mode heating the shared cooler); a peak that moved no further than the starting temperature is then shown as changed, not worse. For the cleanest comparison, let the GPU idle for a few minutes before each run.
 
 ## Hot spot: the hottest point on the chip
 
@@ -304,10 +305,10 @@ Reports for this row are in [`docs/real/`](docs/real/).
 
 **0.2.0** — is it the card it claims to be, and what changed since last time:
 - New **Card identity** check. The chip's architecture, SM count, memory bus and VRAM are compared with a table of GeForce GTX 10 to RTX 50 desktop and laptop models. A chip from another generation, or with far fewer SMs than any version of the model, fails: that is what a renamed (VBIOS-flashed) fake looks like. Other mismatches, and desktop memory rated well below the reference card, are warnings.
-- New `--compare FILE`: compares this run with an earlier JSON report (0.1.x reports included) and lists what got better or worse beyond normal run-to-run variation, plus checks whose result changed. It notes when the runs differ in GPU, mode, heat-test length or starting temperature, or were stopped early, and leaves out VRAM errors planted with `--inject-vram-errors`. Shown in the console, as a before/after table in the HTML report and as `comparison` in the JSON.
+- New `--compare FILE`: compares this run with an earlier JSON report (0.1.x reports included) and lists what got better or worse beyond normal run-to-run variation, plus checks whose result changed. It notes when the runs differ in GPU, mode, heat-test length or starting temperature or GPU power limit, or were stopped early, and leaves out VRAM errors planted with `--inject-vram-errors`. Shown in the console, as a before/after table in the HTML report and as `comparison` in the JSON.
 - New **hot spot** reading in the heat test: the hottest point on the chip, plus the memory junction temperature on GDDR6X and GDDR7 cards, read through NVAPI on Windows. The heat test warns when the hot spot runs more than 25 °C above the GPU temperature (dried paste or a badly seated cooler), or when the hot spot or memory reaches 100 °C, and stops if the hot spot reaches 110 °C. Both are drawn on the temperature chart and tracked by `--compare`. RTX 50 GPUs do not expose the hot spot; the report says so. `hotspot` simulator fault.
 - The driver error history is scanned after the speed tests instead of before them, so querying the Windows event log cannot get in the way of the measurements.
-- PCIe test: a full second of warm-up transfers before measuring (one copy each way was not enough for laptops waking from power saving), best of five runs per direction instead of three, and every run listed in the report, with a note when they vary widely.
+- PCIe test: a full second of warm-up transfers before measuring (one copy each way was not enough for laptops waking from power saving), best of five runs per direction instead of three, and every run listed in the report, with a note when they vary widely. On a laptop, slow transfers on a healthy link now come with advice on the GPU mode: in Hybrid (Optimus) mode an RTX 5050 Laptop moved 9.5 GB/s, and 25.3 GB/s in dGPU mode. The note says when the GPU was not driving the screen (Hybrid mode). A warning no longer says "normal for a laptop" in the same line.
 - `--compare` records where the heat test started: when one run starts from a much warmer GPU, a peak that moved no further than the start is shown as changed, not worse, with a note.
 - The JSON report has a `metrics` object for each check with its numbers (GB/s, TFLOPS, °C, error counts), for scripts and for `--compare`.
 - Simulator: each run varies a little, like a real card (room temperature, boost clock, memory and PCIe speed), so comparisons look like real ones; `--seed` makes a run repeatable. `fake` fault; the simulated GPU is now called "Simulated GeForce RTX 3060" so it matches the model table. New sample report of a fake card.

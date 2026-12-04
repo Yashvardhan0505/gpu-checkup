@@ -528,6 +528,8 @@ CheckResult eval_power_limit(const DeviceInfo& d) {
   }
   fact(r, "Current limit", fmt("%.0f W", d.power_limit_w));
   fact(r, "Default limit", fmt("%.0f W", d.power_default_w));
+  // Neither better nor worse, but a change explains other changes (see compare.cpp).
+  metric(r, "power_limit_w", "GPU power limit", "W", d.power_limit_w, 0, 0.05, true, 0);
   double ratio = d.power_limit_w / d.power_default_w;
   if (ratio < 0.95 && d.laptop) {
     r.status = Status::Info;
@@ -672,6 +674,19 @@ CheckResult eval_event_history(const EventLogScan& s) {
   return r;
 }
 
+// Slow transfers on a laptop with a healthy link are nearly always the laptop's GPU
+// mode or power profile, which also lower the GPU's power limit.
+static std::string laptop_slow_transfer_note(const DeviceInfo& d) {
+  std::string n = "On laptops this is nearly always the GPU mode or the power profile, not a fault: in Hybrid "
+                  "(Optimus, MSHybrid) mode or a quiet, balanced or battery profile, transfers can run at a third "
+                  "of their full speed. ";
+  if (d.display_active == 0)
+    n += "This GPU was not driving the screen during the checkup, so the laptop was in Hybrid mode. ";
+  n += "Switch the GPU mode to dGPU / Ultimate / discrete only (the MUX switch, in the maker's app or the BIOS) and "
+       "pick the Performance profile, then run the checkup again.";
+  return n;
+}
+
 CheckResult eval_pcie(const PcieResult& r0, const DeviceInfo& d, const LinkObservation& link) {
   CheckResult r = make("pcie", "PCIe link & transfer speed");
   double best = std::max(r0.h2d_gbps, r0.d2h_gbps);
@@ -714,6 +729,7 @@ CheckResult eval_pcie(const PcieResult& r0, const DeviceInfo& d, const LinkObser
   // NVML reports the chip's lane count, not how the board is wired. Many cards and
   // nearly all laptops wire 8 lanes to a 16-lane chip, so x8 alone is not a fault.
   bool very_narrow = narrow && link.max_width < 8;
+  bool lanes_by_design = false;
   double eff = theo > 0 ? best / theo : -1.0;
   const double warn_eff = d.laptop ? 0.35 : 0.5;  // laptop platforms vary more
   r.status = Status::Pass;
@@ -736,9 +752,10 @@ CheckResult eval_pcie(const PcieResult& r0, const DeviceInfo& d, const LinkObser
     }
   } else if (narrow) {
     if (d.laptop) {
-      r.summary += " (normal for a laptop)";
-      r.notes.push_back(fmt("The link runs at x%d while the chip supports x%d. Laptops usually wire the GPU with 8 "
-                            "lanes, so this is by design.", link.max_width, d.pcie_max_width));
+      lanes_by_design = true;
+      r.notes.push_back(fmt("The link runs at x%d while the driver reports up to x%d. Laptops wire the GPU with 8 "
+                            "lanes (and many laptop GPUs only have 8), so x%d is by design.",
+                            link.max_width, d.pcie_max_width, link.max_width));
     } else {
       r.notes.push_back(fmt("The link runs at x%d while the chip supports x%d. Many cards (RTX 4060 / 5060 class "
                             "and below) are built with 8 lanes, so this is normal for them. If your card's spec says "
@@ -766,9 +783,14 @@ CheckResult eval_pcie(const PcieResult& r0, const DeviceInfo& d, const LinkObser
     r.notes.push_back("Transfers ran at under a quarter of the link's theoretical speed.");
   } else if (eff >= 0 && eff < warn_eff && r.status == Status::Pass) {
     r.status = Status::Warn;
-    r.notes.push_back("Transfers ran well below the link's theoretical speed. Other devices sharing the link "
-                      "or a slow platform (Thunderbolt enclosures, some laptops) can explain this.");
+    r.notes.push_back(d.laptop ? "Transfers ran well below the link's theoretical speed."
+                               : "Transfers ran well below the link's theoretical speed. Other devices sharing the "
+                                 "link or a slow platform (Thunderbolt enclosures) can explain this.");
   }
+  if (d.laptop && eff >= 0 && eff < warn_eff)
+    r.notes.push_back(laptop_slow_transfer_note(d));
+  // "x8 is normal" next to a warning reads as a contradiction, so it only goes on a pass.
+  if (lanes_by_design && r.status == Status::Pass) r.summary += " (x8 is normal for a laptop)";
   if (d.pcie_gpu_max_gen > 0 && d.pcie_max_gen > 0 && d.pcie_gpu_max_gen > d.pcie_max_gen)
     r.notes.push_back(fmt("The GPU supports Gen%d but this %s tops out at Gen%d. That is a platform "
                           "limit, not a fault.", d.pcie_gpu_max_gen, d.laptop ? "laptop" : "slot or platform",

@@ -352,7 +352,39 @@ static void test_thresholds() {
   bool tight_note = false;
   for (const auto& n : eval_pcie(tight, lap, g5x8).notes) tight_note |= n.find("varied between runs") != std::string::npos;
   EXPECT(!tight_note);
-  EXPECT(lap_c.summary.find("normal for a laptop") != std::string::npos);
+  EXPECT(lap_c.summary.find("(x8 is normal for a laptop)") != std::string::npos);
+  // The real Hybrid-mode run: Gen5 x8 but 9.5 GB/s. A warning, without "normal" in
+  // its summary, that names the GPU mode; "not driving the screen" only when known.
+  PcieResult hybrid = lap_r;
+  hybrid.h2d_gbps = 9.5;
+  hybrid.d2h_gbps = 8.4;
+  lap.pcie_max_width = 16;
+  CheckResult hc = eval_pcie(hybrid, lap, g5x8);
+  EXPECT(hc.status == Status::Warn);
+  EXPECT(hc.summary.find("normal") == std::string::npos);
+  auto note_has = [](const CheckResult& c, const char* text) {
+    for (const auto& n : c.notes)
+      if (n.find(text) != std::string::npos) return true;
+    return false;
+  };
+  EXPECT(note_has(hc, "Hybrid"));
+  EXPECT(note_has(hc, "x8 is by design"));
+  EXPECT(!note_has(hc, "chip supports"));
+  EXPECT(!note_has(hc, "Thunderbolt"));
+  EXPECT(!note_has(hc, "not driving the screen"));
+  DeviceInfo lap_hybrid = lap;
+  lap_hybrid.display_active = 0;
+  EXPECT(note_has(eval_pcie(hybrid, lap_hybrid, g5x8), "not driving the screen"));
+  PcieResult dgpu = hybrid;  // the same laptop in dGPU mode
+  dgpu.h2d_gbps = 25.3;
+  dgpu.d2h_gbps = 24.7;
+  CheckResult dc = eval_pcie(dgpu, lap, g5x8);
+  EXPECT(dc.status == Status::Pass);
+  EXPECT(dc.summary.find("(x8 is normal for a laptop)") != std::string::npos);
+  EXPECT(!note_has(dc, "Hybrid"));
+  DeviceInfo desk_slow = d;  // desktops keep the platform wording, no GPU-mode advice
+  CheckResult dsc = eval_pcie(hybrid, desk_slow, full_link);
+  EXPECT(!note_has(dsc, "Hybrid"));
   bool slot_label = false, chip_label = false;  // a laptop has no slot: the x16 is the chip's maximum
   for (const auto& f : lap_c.facts) {
     if (f.label.find("slot") != std::string::npos) slot_label = true;
@@ -1055,6 +1087,42 @@ static void test_hotspot() {
 }
 
 // The real 27 Nov report against a run like 4 Dec's: the heat test started 14 C warmer.
+static void test_compare_power_limit() {
+  PreviousRun old;
+  std::string err;
+  EXPECT(load_previous_run(GPUCHECK_SOURCE_DIR "/docs/real/rtx5050-laptop_quick-checkup.json", old, err));
+  auto run_with = [&](double limit, bool laptop) {
+    Report r;
+    r.dev.name = "NVIDIA GeForce RTX 5050 Laptop GPU";
+    r.dev.laptop = laptop;
+    r.dev.power_limit_w = limit;
+    r.dev.power_default_w = 35;
+    r.mode = "quick";
+    r.checks.push_back(eval_power_limit(r.dev));
+    return compare_runs(old, r);
+  };
+  auto note_with = [](const Comparison& c, const char* text) {
+    for (const auto& n : c.notes)
+      if (n.find(text) != std::string::npos) return true;
+    return false;
+  };
+  Comparison hybrid = run_with(55, true);  // the real Hybrid-mode run: 100 W -> 55 W
+  const MetricDelta* pl = nullptr;
+  for (const auto& md : hybrid.deltas)
+    if (md.key == "power_limit_w") pl = &md;
+  EXPECT(pl != nullptr);
+  if (pl) {
+    EXPECT(pl->before == 100 && pl->after == 55);
+    EXPECT(pl->changed && pl->verdict == 0);  // neither better nor worse
+  }
+  EXPECT(hybrid.worse == 0);
+  EXPECT(note_with(hybrid, "was 100 W in the earlier run and 55 W now"));
+  EXPECT(note_with(hybrid, "Hybrid"));
+  EXPECT(!note_with(run_with(100, true), "power limit"));
+  EXPECT(!note_with(run_with(115, true), "power limit"));  // raised: nothing to explain
+  EXPECT(note_with(run_with(55, false), "Afterburner"));
+}
+
 static void test_compare_warm_start() {
   PreviousRun old;
   std::string err;
@@ -1242,6 +1310,7 @@ int main() {
       {"compare runs", test_compare},
       {"hot spot", test_hotspot},
       {"compare: warm start", test_compare_warm_start},
+      {"compare: power limit", test_compare_power_limit},
   };
   for (const auto& t : tests) {
     int before = g_fail;
