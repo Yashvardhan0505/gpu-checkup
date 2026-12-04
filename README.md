@@ -1,8 +1,25 @@
 # gpu-checkup
 
+[![CI](https://github.com/Yashvardhan0505/gpu-checkup/actions/workflows/ci.yml/badge.svg)](https://github.com/Yashvardhan0505/gpu-checkup/actions/workflows/ci.yml) [![Latest release](https://img.shields.io/github/v/release/Yashvardhan0505/gpu-checkup)](https://github.com/Yashvardhan0505/gpu-checkup/releases/latest)
+
 A health checkup for NVIDIA GPUs on Windows, desktop or laptop. One command runs a little over a minute of tests: hand-written CUDA kernels, live telemetry from the driver, and the Windows driver error log. You get PASS / WARN / FAIL for each check and an HTML report you can open and share.
 
 It answers one question: **is this card healthy, and does it perform the way this model should?** That matters most when you buy a used or ex-mining card, rent a cloud GPU, or chase random crashes. It also checks that the card **is the model it claims to be**: the chip, SM count, memory bus and VRAM are compared with a table of every GeForce GTX 10 to RTX 50 model, so a cheaper GPU with a renamed VBIOS is caught. During the heat test it also watches the **hot spot**, the hottest point on the chip, which shows dried thermal paste or a badly seated cooler long before the normal temperature does. Run it again later with `--compare` to see what changed since the last checkup.
+
+**Download:** [`gpu-checkup.exe` from the latest release](https://github.com/Yashvardhan0505/gpu-checkup/releases/latest). It needs only the NVIDIA driver, nothing to install. Run it from a terminal, or double-click it. See [Download and SmartScreen](#download-and-smartscreen) if Windows warns about it.
+
+## Where it fits
+
+gpu-checkup does not replace the established tools; it answers a different question in one run.
+
+| You want to | Use |
+|---|---|
+| A yes/no health verdict in plain English, with a shareable report, for a used card, a new laptop or a crashing PC | **gpu-checkup** |
+| Know whether the card is the model it claims to be (a renamed, VBIOS-flashed fake) | **gpu-checkup** (card identity check) |
+| See what changed since an earlier checkup: after a repaste, a driver update, or months of use | **gpu-checkup** (`--compare`) |
+| Stress-test for hours, tune an overclock, or test the CPU and power supply too | OCCT |
+| Watch every sensor in the PC live | HWiNFO |
+| The maximum possible GPU heat (a power virus) | FurMark |
 
 ## A real run: RTX 5050 Laptop GPU
 
@@ -18,7 +35,7 @@ A one-minute checkup on a real laptop (Windows 11, driver 621.24, CUDA 13.5, 27 
 | FP32 throughput | 14.04 TFLOPS, 97% of the peak for its 2820 MHz clock |
 | Memory bandwidth | 307 GB/s of 384 GB/s spec (80%) |
 | PCIe | 26.2 GB/s host to GPU at Gen5 x8, normal for a laptop |
-| Heat test | 71 °C peak at 55 W, no throttling |
+| Heat test | 71 °C peak at 55 W, no throttling. With 0.2.1's game-like load (4 Dec): 81 °C at 97 W, still no throttling |
 
 Full reports: [quick checkup](https://yashvardhan0505.github.io/gpu-checkup/real/rtx5050-laptop_quick-checkup.html) and [VRAM test at 95%](https://yashvardhan0505.github.io/gpu-checkup/real/rtx5050-laptop_vram95.html). The raw files, including the JSON data, are in [`docs/real/`](docs/real/); the GPU's unique ID was removed before publishing.
 
@@ -194,6 +211,20 @@ build.bat release    :: builds for every major GPU generation, so you can share 
 
 `build.bat` finds `nvcc` and sets up the MSVC environment itself (via `vswhere`), so it works from a normal Command Prompt. **In PowerShell** (the default terminal in Windows 11 and VS Code), put `.\` in front of programs in the current folder: `.\build.bat`, `.\build\gpu-checkup.exe`. Otherwise PowerShell says the command is not recognized. CMake also works: `cmake -B build && cmake --build build --config Release`.
 
+## Download and SmartScreen
+
+Each [release](https://github.com/Yashvardhan0505/gpu-checkup/releases) has a ready-built `gpu-checkup.exe` for every NVIDIA generation from GTX 10 on. It is not code-signed (a certificate costs money every year), so Windows SmartScreen may say "Windows protected your PC". Click **More info**, then **Run anyway**. To check that the file is the one published here, compare its SHA-256 with the value below:
+
+```powershell
+Get-FileHash .\gpu-checkup.exe -Algorithm SHA256
+```
+
+| Release | SHA-256 of `gpu-checkup.exe` |
+|---|---|
+| 0.2.1 | `6a372b5ae0a87c29d6b0bb53cb46737f48036b8301fcb0fd99ae34d97674f320` |
+
+Or build it yourself from source (below). The [CI](https://github.com/Yashvardhan0505/gpu-checkup/actions/workflows/ci.yml) also builds the `.exe` on every change to `main`, with its SHA-256, as a downloadable artifact.
+
 ## Use
 
 ```bat
@@ -294,12 +325,15 @@ These scripts use stand-in headers in `tools/`.
 
 ## Validation status
 
-- [x] Unit tests, sanitizer runs and the simulator pass on Linux.
+- [x] Unit tests, sanitizer runs and the simulator pass on Linux, on every push and pull request ([CI](https://github.com/Yashvardhan0505/gpu-checkup/actions/workflows/ci.yml)), which also builds the Windows `.exe` with the CUDA Toolkit and MSVC.
 - [x] `backend_cuda.cu` type-checks in clang CUDA mode for sm_75 and sm_86, and the Windows-only code type-checks against SDK stand-ins.
 - [x] Built with nvcc 13.5 + MSVC 17.14 (Build Tools for Visual Studio 2022) on Windows 11, first try, and run on a real GPU.
 - [x] Fault injection on real hardware: 25 bit flips planted, 25 errors reported, none missed or extra.
 - [ ] Desktop cards and more GPU generations.
-- [ ] 0.2.0 on real hardware. The CUDA backend did not change; the new card identity check and `--compare` are covered by unit tests, sanitizer runs and the simulator, and the identity check passes on the RTX 5050 Laptop GPU values recorded in `docs/real/`.
+- [x] 0.2.1 on real hardware (RTX 5050 Laptop GPU, driver 621.47): card identity, memory temperature, `--compare` and the game-like heat test (97 W of 100 W, 81 °C).
+- [ ] Hot-spot reading on RTX 20, 30 and 40 cards (RTX 50 does not report it).
+
+**Tested it on your GPU?** Please [share your results](https://github.com/Yashvardhan0505/gpu-checkup/issues/new?template=test-results.yml): every new GPU confirms the identity table, the hot-spot reading and the heat test on more hardware.
 
 Reports for this row are in [`docs/real/`](docs/real/).
 
