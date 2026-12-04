@@ -1328,16 +1328,6 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
   ErrorCounters before;
   if (have_tel) before = tel.counters();
   emit(eval_mem_errors(before, have_tel));
-  if (!skip("events")) {
-    if (rep.simulated) {
-      CheckResult r = make("event_history", "Driver error history");
-      r.status = Status::Skip;
-      r.summary = "Not scanned in simulation mode";
-      emit(r);
-    } else {
-      emit(eval_event_history(scan_driver_events(30LL * 24 * 3600 * 1000)));
-    }
-  }
 
   // ---- transfers and throughput
   if (!skip("pcie"))
@@ -1537,6 +1527,23 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
     if (relevant) emit(eval_power_source(power_start, power_end, battery_seen, d.laptop));
   }
 
+  // ---- driver error history. Scanned after the GPU tests: querying 30 days of the
+  // event log keeps Windows busy for a while and slowed the PCIe test that followed
+  // it (12 instead of 16 GB/s on an RTX 5050 laptop). The window ends where the
+  // "during the checkup" scan below starts, so no event is counted twice.
+  // Both scans split at 5 s before the checkup started, worked out when each one runs.
+  auto since_start_ms = [&]() { return (long long)(secs_since(t_start) * 1000.0) + 5000; };
+  if (!skip("events")) {
+    if (rep.simulated) {
+      CheckResult r = make("event_history", "Driver error history");
+      r.status = Status::Skip;
+      r.summary = "Not scanned in simulation mode";
+      emit(r);
+    } else {
+      emit(eval_event_history(scan_driver_events(30LL * 24 * 3600 * 1000, since_start_ms())));
+    }
+  }
+
   // ---- errors that appeared while we ran
   {
     ErrorCounters after;
@@ -1544,7 +1551,7 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
     EventLogScan during;
     bool have_events = false;
     if (!rep.simulated && !skip("events")) {
-      during = scan_driver_events((long long)(secs_since(t_start) * 1000.0) + 5000);
+      during = scan_driver_events(since_start_ms());
       have_events = during.supported && during.ok;
     }
     emit(eval_run_errors(before, after, have_tel, during, have_events));

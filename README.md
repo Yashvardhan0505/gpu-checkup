@@ -43,7 +43,6 @@ GPU 0: Simulated GeForce RTX 3060 | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.
   PASS   Power limit                   At default (170 W)
   SKIP   Memory error counters         Not reported by this GPU (normal for GeForce cards)
          - The VRAM pattern test below is the memory check that applies to this card.
-  SKIP   Driver error history          Not scanned in simulation mode
   WARN   PCIe link & transfer speed    Host->GPU 6.3 GB/s, GPU->host 6.4 GB/s at Gen3 x8
          - Under load the link ran at Gen3 x8, but this GPU and slot can do Gen4 x16. Common causes: a riser cable, a card that is not fully seated, dirty contacts, or the PCIe setting in the BIOS.
   PASS   Memory bandwidth              322 GB/s of 360 GB/s spec (89%)
@@ -57,6 +56,7 @@ GPU 0: Simulated GeForce RTX 3060 | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.
          - The temperature was still climbing at the end (+2.7 C in the last stretch). Run --full for a 10-minute test that reaches a steady temperature.
          - This test uses an FP32 FMA load plus memory sweeps. Power-virus tests (FurMark, OCCT) can run hotter.
   PASS   VRAM integrity (hot)          No errors in 128 MB (4 patterns)
+  SKIP   Driver error history          Not scanned in simulation mode
   PASS   Errors during the checkup     No new driver errors or error counters during the checkup
 
 Verdict: WARN  Needs a look. Usable, with 2 warnings to review (simulated GPU).
@@ -174,7 +174,7 @@ Because the call is undocumented, every value is range-checked (a hot spot must 
 | **Power limit** | NVML current vs default limit. | Lowered limit on a desktop card, which is common on ex-mining cards. Laptop limits are shown for information: the laptop maker sets them. |
 | **Power source** (laptops) | Windows power status at the start, every few seconds during the heat test, and at the end. | The laptop ran on battery for any part of the checkup, which understates speed and heat. |
 | **Memory error counters** | ECC, retired pages and remapped rows where the GPU reports them (workstation and datacenter cards). | Uncorrectable errors, pending retirements or remaps. |
-| **Driver error history** | Windows System log: `nvlddmkm` errors and display-driver resets (TDR, event 4101) in the last 30 days. | Any found. They count as a warning, because unstable overclocks and game bugs also cause them. |
+| **Driver error history** | Windows System log: `nvlddmkm` errors and display-driver resets (TDR, event 4101) in the 30 days before the checkup. Scanned after the speed tests, because querying the log can slow a PCIe test that runs straight after it. | Any found. They count as a warning, because unstable overclocks and game bugs also cause them. |
 | **Errors during the checkup** | The same log and counters, checked again for anything new while the tests ran. PCIe replay counter delta. | New driver errors or ECC errors while under test (fail), or link retransmissions (warn). |
 
 ## Build (Windows)
@@ -306,6 +306,8 @@ Reports for this row are in [`docs/real/`](docs/real/).
 - New **Card identity** check. The chip's architecture, SM count, memory bus and VRAM are compared with a table of GeForce GTX 10 to RTX 50 desktop and laptop models. A chip from another generation, or with far fewer SMs than any version of the model, fails: that is what a renamed (VBIOS-flashed) fake looks like. Other mismatches, and desktop memory rated well below the reference card, are warnings.
 - New `--compare FILE`: compares this run with an earlier JSON report (0.1.x reports included) and lists what got better or worse beyond normal run-to-run variation, plus checks whose result changed. It notes when the runs differ in GPU, mode, heat-test length or starting temperature, or were stopped early, and leaves out VRAM errors planted with `--inject-vram-errors`. Shown in the console, as a before/after table in the HTML report and as `comparison` in the JSON.
 - New **hot spot** reading in the heat test: the hottest point on the chip, plus the memory junction temperature on GDDR6X and GDDR7 cards, read through NVAPI on Windows. The heat test warns when the hot spot runs more than 25 °C above the GPU temperature (dried paste or a badly seated cooler), or when the hot spot or memory reaches 100 °C, and stops if the hot spot reaches 110 °C. Both are drawn on the temperature chart and tracked by `--compare`. RTX 50 GPUs do not expose the hot spot; the report says so. `hotspot` simulator fault.
+- The driver error history is scanned after the speed tests instead of before them. On an RTX 5050 laptop, querying 30 days of the Windows event log slowed the PCIe test that followed it from about 16 to 12 GB/s, once enough for a false warning.
+- `--compare` records where the heat test started: when one run starts from a much warmer GPU, a peak that moved no further than the start is shown as changed, not worse, with a note.
 - The JSON report has a `metrics` object for each check with its numbers (GB/s, TFLOPS, °C, error counts), for scripts and for `--compare`.
 - Simulator: each run varies a little, like a real card (room temperature, boost clock, memory and PCIe speed), so comparisons look like real ones; `--seed` makes a run repeatable. `fake` fault; the simulated GPU is now called "Simulated GeForce RTX 3060" so it matches the model table. New sample report of a fake card.
 
