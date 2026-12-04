@@ -1,0 +1,122 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  # Everything that runs without a GPU: unit tests (also under ASan/UBSan), the
+  # clang type checks of the CUDA and Windows code, the NVAPI reader against a
+  # fake driver, and a short simulated checkup.
+  linux:
+    name: Tests (Linux, no GPU)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+
+      - name: Build
+        run: |
+          cmake -S . -B build -DGPUCHECK_WITH_CUDA=OFF -DCMAKE_BUILD_TYPE=Release
+          cmake --build build -j
+
+      - name: Unit tests
+        run: ctest --test-dir build --output-on-failure
+
+      - name: Unit tests with ASan and UBSan
+        run: |
+          cmake -S . -B build-asan -DGPUCHECK_WITH_CUDA=OFF -DCMAKE_CXX_COMPILER=g++ \
+            -DCMAKE_CXX_FLAGS="-fsanitize=address,undefined -fno-sanitize-recover=undefined -g"
+          cmake --build build-asan -j
+          ctest --test-dir build-asan --output-on-failure
+
+      - name: CUDA code type check (clang)
+        run: bash tools/check_cuda_syntax.sh
+
+      - name: Windows code type check (clang)
+        run: bash tools/check_windows_syntax.sh
+
+      - name: NVAPI reader against a fake driver
+        run: bash tools/check_nvapi_reader.sh
+
+      - name: Simulated checkup
+        run: |
+          ./build/gpu-checkup --simulate --seed 1 --soak 10 --no-pause --no-color --out sim --name healthy
+          # A planted fault must fail the run (exit code 1).
+          set +e
+          ./build/gpu-checkup --simulate --seed 1 --sim-faults compute --soak 10 --no-pause --no-color --out sim --name faulty
+          code=$?
+          set -e
+          test "$code" -eq 1
+          ./build/gpu-checkup --simulate --seed 2 --soak 10 --no-pause --no-color --out sim --name again --compare sim/healthy.json
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: simulated-reports
+          path: sim/
+
+  # Strict warnings with clang on the code shared by the app and the tests.
+  warnings:
+    name: Strict warnings (clang)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install clang
+        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: clang -Wall -Wextra -Wshadow -Wpedantic -Werror
+        run: |
+          for f in src/*.cpp tests/test_core.cpp; do
+            clang++ -std=c++17 -fsyntax-only -Wall -Wextra -Wshadow -Wpedantic -Wno-unused-parameter -Werror \
+              -Isrc -DGPUCHECK_SOURCE_DIR="\"$PWD\"" "$f"
+          done
+
+  # The real Windows build, as a user makes it: build.bat release with the CUDA
+  # Toolkit and MSVC. The runner has no NVIDIA GPU, so the .exe is run in
+  # simulator mode. The .exe and its SHA-256 are kept as an artifact.
+  windows:
+    name: Windows build (CUDA)
+    # windows-2022: Visual Studio 2022, which CUDA 12.x supports (windows-latest has
+    # a newer Visual Studio that nvcc 12.8 rejects). The same compiler as the
+    # tested build: nvcc + MSVC 17.x.
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the CUDA Toolkit
+        uses: Jimver/cuda-toolkit@v0.2.24
+        with:
+          cuda: '12.8.0'
+          method: network
+          sub-packages: '["nvcc", "cudart", "visual_studio_integration"]'
+
+      - name: build.bat release
+        shell: cmd
+        run: build.bat release
+
+      - name: Simulated checkup with the Windows build
+        shell: pwsh
+        run: |
+          .\build\gpu-checkup.exe --version
+          .\build\gpu-checkup.exe --simulate --seed 1 --soak 10 --no-pause --no-color --out sim --name healthy
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+
+      - name: SHA-256
+        shell: pwsh
+        run: |
+          $h = (Get-FileHash .\build\gpu-checkup.exe -Algorithm SHA256).Hash.ToLower()
+          "$h  gpu-checkup.exe" | Out-File -Encoding ascii .\build\gpu-checkup.exe.sha256
+          Get-Content .\build\gpu-checkup.exe.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpu-checkup-windows
+          path: |
+            build/gpu-checkup.exe
+            build/gpu-checkup.exe.sha256

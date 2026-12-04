@@ -11,6 +11,11 @@ add_library(gpucheck_core STATIC
   src/backend_common.cpp
   src/backend_sim.cpp
   src/checks.cpp
+  src/checks_common.cpp
+  src/checks_device.cpp
+  src/checks_heat.cpp
+  src/checks_perf.cpp
+  src/checks_vram.cpp
   src/common.cpp
   src/compare.cpp
   src/eventlog.cpp

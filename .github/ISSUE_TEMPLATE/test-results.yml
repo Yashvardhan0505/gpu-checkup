@@ -1,0 +1,77 @@
+name: Share your results
+description: Ran gpu-checkup on your GPU? Share the result, good or bad. Every new GPU helps confirm the checks on more hardware.
+title: "Results: <GPU model>"
+labels: ["test results"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for testing! A healthy result is just as useful as a problem.
+        The most useful run is the full checkup: `gpu-checkup.exe --full` (about 15 minutes).
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU
+      description: As gpu-checkup shows it on its second line.
+      placeholder: NVIDIA GeForce RTX 4070 SUPER
+    validations:
+      required: true
+  - type: dropdown
+    id: form
+    attributes:
+      label: Desktop or laptop
+      options:
+        - Desktop
+        - Laptop
+        - eGPU / other
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: gpu-checkup version and mode
+      placeholder: 0.2.1, --full
+    validations:
+      required: true
+  - type: dropdown
+    id: verdict
+    attributes:
+      label: Verdict
+      options:
+        - PASS (healthy)
+        - WARN (needs a look)
+        - FAIL (problems found)
+        - ERROR (a test could not run)
+    validations:
+      required: true
+  - type: dropdown
+    id: agree
+    attributes:
+      label: Does the result match what you know about this GPU?
+      description: For example, it passes but crashes in games, or it warns about something that is fine.
+      options:
+        - "Yes"
+        - "No (please explain below)"
+        - Not sure
+    validations:
+      required: true
+  - type: textarea
+    id: console
+    attributes:
+      label: Console output
+      description: Copy everything from "gpu-checkup 0.2.1" to the "Data:" line.
+      render: text
+    validations:
+      required: true
+  - type: textarea
+    id: files
+    attributes:
+      label: Report files (optional, very helpful)
+      description: |
+        Drag the .json report (and the .html if you like) into this box. GitHub accepts .json files.
+        The .json contains your GPU's unique ID ("uuid"). To leave it out, open the file in a text editor and replace the ID with "redacted" first.
+  - type: textarea
+    id: notes
+    attributes:
+      label: Anything else
+      description: Anything unusual, the laptop's power mode, a recent repaste, an overclock.
