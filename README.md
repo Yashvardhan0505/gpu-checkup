@@ -263,7 +263,12 @@ src/
   telemetry_nvml.cpp NVML, loaded at run time
   nvapi_thermal.cpp  hot spot and memory junction temperature (Windows NVAPI)
   eventlog.cpp       Windows event log scan (nvlddmkm, TDR)
-  checks.cpp         test orchestration and PASS/WARN/FAIL thresholds
+  checks.cpp         the test runner: runs each test in order and builds the report
+  checks_device.cpp  card details, identity, power limit, error counters, driver history, power source
+  checks_perf.cpp    PCIe, memory bandwidth, FP32 throughput and exact-result checks
+  checks_vram.cpp    VRAM test plan and verdict
+  checks_heat.cpp    heat-test summary and verdict
+  checks_common.cpp  shared helpers and the overall verdict
   report.cpp         console, JSON and HTML output
 tests/test_core.cpp  unit tests (no GPU needed)
 tools/               clang type checks of the CUDA and Windows code, and a fake NVIDIA driver for the NVAPI reader
