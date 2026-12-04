@@ -683,7 +683,15 @@ CheckResult eval_pcie(const PcieResult& r0, const DeviceInfo& d, const LinkObser
   fact(r, "Host to GPU", fmt_gbps(r0.h2d_gbps));
   fact(r, "GPU to host", fmt_gbps(r0.d2h_gbps));
   fact(r, "Transfer size", fmt("%s x %d", fmt_bytes(r0.bytes).c_str(), r0.reps) +
-                               (r0.trials > 1 ? fmt(", best of %d runs", r0.trials) : std::string()));
+                               (r0.trials > 1 ? fmt(", best of %d runs", r0.trials) : std::string()) +
+                               (r0.warmup_s > 0 ? fmt(" after %.1f s of warm-up", r0.warmup_s) : std::string()));
+  auto runs_text = [](const std::vector<double>& v) {
+    std::vector<std::string> parts;
+    for (double x : v) parts.push_back(fmt("%.1f", x));
+    return join(parts, ", ") + " GB/s";
+  };
+  if (r0.h2d_runs.size() > 1) fact(r, "Runs, host to GPU", runs_text(r0.h2d_runs));
+  if (r0.d2h_runs.size() > 1) fact(r, "Runs, GPU to host", runs_text(r0.d2h_runs));
   if (link.samples > 0) fact(r, "Link under load", link_str(link.max_gen, link.max_width));
   if (d.pcie_max_gen > 0)
     fact(r, d.laptop ? "Max the driver reports (chip)" : "Best link for this GPU + slot",
@@ -737,6 +745,22 @@ CheckResult eval_pcie(const PcieResult& r0, const DeviceInfo& d, const LinkObser
                             "x16, reseat it and check the slot or riser.", link.max_width, d.pcie_max_width));
     }
   }
+  // A wide spread between runs means the platform was still changing speed (power
+  // states, background work), so the best run is a better guide than any one run.
+  double lo = 0, hi = 0;
+  for (const auto* runs : {&r0.h2d_runs, &r0.d2h_runs})
+    if (runs->size() > 1) {
+      auto mm = std::minmax_element(runs->begin(), runs->end());
+      if (hi == 0 || *mm.first / *mm.second < lo / hi) {
+        lo = *mm.first;
+        hi = *mm.second;
+      }
+    }
+  if (hi > 0 && lo < 0.8 * hi)
+    r.notes.push_back(fmt("The speed varied between runs, from %.1f to %.1f GB/s, so the platform was still changing "
+                          "speed during the test. On laptops that is usually power saving (CPU, memory or the link "
+                          "waking up) or background work; the best run is the one reported.",
+                          lo, hi));
   if (eff >= 0 && eff < 0.25) {
     r.status = Status::Fail;
     r.notes.push_back("Transfers ran at under a quarter of the link's theoretical speed.");
@@ -1527,10 +1551,9 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
     if (relevant) emit(eval_power_source(power_start, power_end, battery_seen, d.laptop));
   }
 
-  // ---- driver error history. Scanned after the GPU tests: querying 30 days of the
-  // event log keeps Windows busy for a while and slowed the PCIe test that followed
-  // it (12 instead of 16 GB/s on an RTX 5050 laptop). The window ends where the
-  // "during the checkup" scan below starts, so no event is counted twice.
+  // ---- driver error history. Scanned after the GPU tests, so querying 30 days of the
+  // event log cannot get in the way of the speed measurements. The window ends where
+  // the "during the checkup" scan below starts, so no event is counted twice.
   // Both scans split at 5 s before the checkup started, worked out when each one runs.
   auto since_start_ms = [&]() { return (long long)(secs_since(t_start) * 1000.0) + 5000; };
   if (!skip("events")) {

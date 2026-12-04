@@ -137,7 +137,13 @@ class SimBackend : public Backend {
     r.d2h_gbps = (slow ? 6.6 : 25.9) * v.d2h;
     r.bytes = bytes;
     r.reps = reps;
-    r.trials = 3;
+    r.trials = 5;
+    r.warmup_s = 1.0;
+    // The best run is the headline; the others land a few percent below it.
+    for (int t = 0; t < r.trials; ++t) {
+      r.h2d_runs.push_back(r.h2d_gbps * (t == 2 ? 1.0 : 0.95 + 0.01 * t));
+      r.d2h_runs.push_back(r.d2h_gbps * (t == 3 ? 1.0 : 0.95 + 0.01 * t));
+    }
     return r;
   }
 

@@ -330,6 +330,28 @@ static void test_thresholds() {
   for (const auto& f : lap_c.facts) best_of |= f.label == "Transfer size" && f.value == "256 MB x 12, best of 3 runs";
   EXPECT(best_of);
   EXPECT(lap_c.status == Status::Pass);
+  // Every run is listed; a wide spread gets a note, a tight one does not.
+  PcieResult spread = lap_r;
+  spread.trials = 5;
+  spread.warmup_s = 1.04;
+  spread.h2d_runs = {9.5, 12.0, 13.1, 13.3, 16.4};
+  spread.d2h_runs = {13.6, 13.9, 14.0, 13.8, 13.9};
+  CheckResult sc = eval_pcie(spread, lap, g5x8);
+  std::string runs, size;
+  for (const auto& f : sc.facts) {
+    if (f.label == "Runs, host to GPU") runs = f.value;
+    if (f.label == "Transfer size") size = f.value;
+  }
+  EXPECT_EQ(runs, std::string("9.5, 12.0, 13.1, 13.3, 16.4 GB/s"));
+  EXPECT_EQ(size, std::string("256 MB x 12, best of 5 runs after 1.0 s of warm-up"));
+  bool varied = false;
+  for (const auto& n : sc.notes) varied |= n.find("from 9.5 to 16.4 GB/s") != std::string::npos;
+  EXPECT(varied);
+  PcieResult tight = spread;
+  tight.h2d_runs = {16.0, 16.2, 16.4, 16.3, 16.1};
+  bool tight_note = false;
+  for (const auto& n : eval_pcie(tight, lap, g5x8).notes) tight_note |= n.find("varied between runs") != std::string::npos;
+  EXPECT(!tight_note);
   EXPECT(lap_c.summary.find("normal for a laptop") != std::string::npos);
   bool slot_label = false, chip_label = false;  // a laptop has no slot: the x16 is the chip's maximum
   for (const auto& f : lap_c.facts) {
