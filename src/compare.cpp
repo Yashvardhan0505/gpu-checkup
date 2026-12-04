@@ -243,7 +243,9 @@ Comparison compare_runs(const PreviousRun& p, const Report& now) {
                       "), so differences are expected.");
   else if (!p.uuid.empty() && !now.dev.uuid.empty() && p.uuid != "redacted" && p.uuid != now.dev.uuid)
     c.notes.push_back("Same model, but a different card: the GPU's unique ID differs.");
-  if (!p.mode.empty() && p.mode != now.mode)
+  bool heat_compared = false;
+  for (const auto& d : c.deltas) heat_compared |= d.check_id == "soak";
+  if (!p.mode.empty() && p.mode != now.mode && heat_compared)
     c.notes.push_back("The previous run was a " + p.mode + " checkup and this one a " + now.mode +
                       " checkup. Heat-test numbers depend on how long the test runs.");
   if (p.simulated != now.simulated)

@@ -956,6 +956,13 @@ static void test_compare() {
   for (const auto& d : ci.deltas) EXPECT(d.key != "errors");
   EXPECT(!ci.notes.empty());
 
+  // A different mode only matters when there are heat-test numbers to compare.
+  Report nosoak = sample_report();
+  nosoak.mode = "quick (custom)";
+  nosoak.checks.pop_back();  // the heat test was skipped
+  Comparison cn = compare_runs(prev, nosoak);
+  for (const auto& n : cn.notes) EXPECT(n.find("Heat-test numbers") == std::string::npos);
+
   // Heat tests of different lengths get a note.
   Report shorter = sample_report();
   for (auto& ch : shorter.checks)
