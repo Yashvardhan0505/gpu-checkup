@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "checks.h"
+#include "compare.h"
 #include "report_assets.h"
 
 namespace gc {
@@ -175,6 +176,8 @@ void write_samples(JsonWriter& j, const std::vector<TelemetrySample>& samples) {
     j.kv_int("util_pct", x.util_pct);
     j.kv_int("pcie_gen", x.pcie_gen);
     j.kv_int("pcie_width", x.pcie_width);
+    j.kv_int("hotspot_c", x.hotspot_c);
+    j.kv_int("mem_junction_c", x.mem_junction_c);
     j.end_object();
   }
   j.end_array();
@@ -230,6 +233,10 @@ std::string render_json(const Report& r) {
   j.kv_int("temp_gpu_max_c", d.temp_gpu_max_c);
   j.kv("driver_model", d.driver_model == 0 ? "WDDM" : d.driver_model == 1 ? "TCC" : d.driver_model == 2 ? "MCDM" : "");
   j.kv_int("display_active", d.display_active);
+  j.kv_bool("hotspot_sensor", d.hotspot_sensor);
+  j.kv_bool("mem_junction_sensor", d.mem_junction_sensor);
+  if (!d.thermal_note.empty()) j.kv("thermal_note", d.thermal_note);
+  if (!d.thermal_raw.empty()) j.kv("thermal_sensors_raw", d.thermal_raw);
   j.end_object();
 
   j.key("checks");
@@ -254,9 +261,66 @@ std::string render_json(const Report& r) {
     j.begin_array();
     for (const auto& n : c.notes) j.str(n);
     j.end_array();
+    j.key("metrics");
+    j.begin_object();
+    for (const auto& m : c.metrics) {
+      j.key(m.key.c_str());
+      j.num(m.value);
+    }
+    j.end_object();
     j.end_object();
   }
   j.end_array();
+
+  if (r.comparison.present) {
+    const Comparison& cmp = r.comparison;
+    j.key("comparison");
+    j.begin_object();
+    j.kv("file", cmp.file);
+    j.kv("before_started_at", cmp.before_started_at);
+    j.kv("before_version", cmp.before_version);
+    j.kv("before_mode", cmp.before_mode);
+    j.kv("before_gpu", cmp.before_gpu);
+    j.kv("before_verdict", cmp.before_verdict);
+    j.key("worse");
+    j.integer(cmp.worse);
+    j.key("better");
+    j.integer(cmp.better);
+    j.key("same");
+    j.integer(cmp.same);
+    j.key("metrics");
+    j.begin_array();
+    for (const auto& md : cmp.deltas) {
+      j.begin_object();
+      j.kv("check", md.check_id);
+      j.kv("key", md.key);
+      j.kv("label", md.label);
+      j.kv("unit", md.unit);
+      j.key("before");
+      j.num(md.before);
+      j.key("after");
+      j.num(md.after);
+      j.kv("change", md.verdict > 0 ? "better" : md.verdict < 0 ? "worse" : md.changed ? "changed" : "same");
+      j.end_object();
+    }
+    j.end_array();
+    j.key("status_changes");
+    j.begin_array();
+    for (const auto& s : cmp.status_changes) {
+      j.begin_object();
+      j.kv("check", s.id);
+      j.kv("title", s.title);
+      j.kv("before", status_label(s.before));
+      j.kv("after", status_label(s.after));
+      j.end_object();
+    }
+    j.end_array();
+    j.key("notes");
+    j.begin_array();
+    for (const auto& n : cmp.notes) j.str(n);
+    j.end_array();
+    j.end_object();
+  }
 
   j.key("heat_test_samples");
   write_samples(j, r.soak);
@@ -327,6 +391,13 @@ std::string soak_json(const Report& r) {
   series("sm", [](const TelemetrySample& x) { return (double)x.sm_mhz; });
   series("power", [](const TelemetrySample& x) { return x.power_w < 0 ? -1.0 : std::round(x.power_w * 10.0) / 10.0; });
   series("fan", [](const TelemetrySample& x) { return (double)x.fan_pct; });
+  bool any_hot = false, any_mem = false;
+  for (const auto& x : r.soak) {
+    any_hot = any_hot || x.hotspot_c >= 0;
+    any_mem = any_mem || x.mem_junction_c >= 0;
+  }
+  if (any_hot) series("hotspot", [](const TelemetrySample& x) { return (double)x.hotspot_c; });
+  if (any_mem) series("memj", [](const TelemetrySample& x) { return (double)x.mem_junction_c; });
   j.key("reasons");
   j.begin_array();
   for (const auto& x : r.soak) j.str(describe_reasons(x.reasons));
@@ -448,6 +519,49 @@ std::string render_html(const Report& r) {
   }
   h += "</ul></section>\n";
 
+  // ---- comparison with an earlier run (--compare)
+  if (r.comparison.present) {
+    const Comparison& cmp = r.comparison;
+    h += "<section class=\"card\" id=\"compare\"><h2>Compared with an earlier run</h2>";
+    std::vector<std::string> about;
+    if (!cmp.before_started_at.empty()) about.push_back(cmp.before_started_at);
+    if (!cmp.before_mode.empty()) about.push_back(cmp.before_mode + " checkup");
+    if (!cmp.before_version.empty()) about.push_back("gpu-checkup " + cmp.before_version);
+    if (!cmp.before_verdict.empty()) about.push_back("verdict " + cmp.before_verdict);
+    h += "<p class=\"hint\">" + html_escape((cmp.file.empty() ? std::string("Previous report") : cmp.file) +
+                                         (about.empty() ? std::string() : ": " + join(about, " \xC2\xB7 "))) + "</p>";
+    h += fmt("<p class=\"cmp-counts\"><span class=\"cmp worse\">%d worse</span> \xC2\xB7 "
+             "<span class=\"cmp better\">%d better</span> \xC2\xB7 %d about the same</p>",
+             cmp.worse, cmp.better, cmp.same);
+    if (!cmp.notes.empty()) {
+      h += "<ul class=\"notes\">";
+      for (const auto& n : cmp.notes) h += "<li>" + html_escape(n) + "</li>";
+      h += "</ul>";
+    }
+    if (!cmp.status_changes.empty()) {
+      h += "<ul class=\"cmp-status\">";
+      for (const auto& s : cmp.status_changes)
+        h += "<li><span class=\"check-title\">" + html_escape(s.title) + "</span> " + pill(s.before) +
+             " <span aria-label=\"changed to\">&rarr;</span> " + pill(s.after) + "</li>";
+      h += "</ul>";
+    }
+    if (!cmp.deltas.empty()) {
+      h += "<div class=\"scroll\"><table class=\"data cmp-table\"><thead><tr><th>Measurement</th><th>Before</th>"
+           "<th>Now</th><th>Change</th><th></th></tr></thead><tbody>";
+      for (const auto& md : cmp.deltas) {
+        const char* cls = md.verdict > 0 ? "better" : md.verdict < 0 ? "worse" : "same";
+        const char* word = md.verdict > 0 ? "better" : md.verdict < 0 ? "worse" : md.changed ? "changed" : "about the same";
+        h += std::string("<tr class=\"") + cls + "\"><th scope=\"row\">" + html_escape(md.label) + "</th><td>" +
+             html_escape(format_metric_value(md.before, md.unit, md.decimals)) + "</td><td>" +
+             html_escape(format_metric_value(md.after, md.unit, md.decimals)) + "</td><td>" +
+             html_escape(format_metric_change(md)) + "</td><td><span class=\"cmp " + cls + "\">" + word +
+             "</span></td></tr>";
+      }
+      h += "</tbody></table></div>";
+    }
+    h += "</section>\n";
+  }
+
   // ---- heat-test charts
   if (!r.soak.empty()) {
     h += "<section class=\"card\" id=\"heat\"><h2>Heat test</h2>";
@@ -458,7 +572,14 @@ std::string render_html(const Report& r) {
     h += "<noscript><p class=\"hint\">Charts need JavaScript; the table below has every value.</p></noscript>";
     h += fmt("<details class=\"table-view\"><summary>Data table (%d samples)</summary><div class=\"scroll\"><table class=\"data\">",
              (int)r.soak.size());
-    h += "<thead><tr><th>Time</th><th>Temp</th><th>SM clock</th><th>Memory clock</th><th>Power</th><th>Fan</th><th>Clock limits</th></tr></thead><tbody>";
+    bool any_hot = false, any_mem = false;
+    for (const auto& x : r.soak) {
+      any_hot = any_hot || x.hotspot_c >= 0;
+      any_mem = any_mem || x.mem_junction_c >= 0;
+    }
+    h += std::string("<thead><tr><th>Time</th><th>Temp</th>") + (any_hot ? "<th>Hot spot</th>" : "") +
+         (any_mem ? "<th>Memory temp</th>" : "") +
+         "<th>SM clock</th><th>Memory clock</th><th>Power</th><th>Fan</th><th>Clock limits</th></tr></thead><tbody>";
     for (const auto& x : r.soak) {
       auto cell = [](long long v, const char* unit) {
         return v < 0 ? std::string("&ndash;") : fmt("%lld%s", v, unit);
@@ -466,6 +587,8 @@ std::string render_html(const Report& r) {
       long long tenths = std::llround(x.t * 10.0);
       h += "<tr><td>" + fmt("%lld:%02lld.%lld", tenths / 600, (tenths % 600) / 10, tenths % 10) + "</td><td>" +
            cell(x.temp_c, " &deg;C") + "</td><td>" +
+           (any_hot ? cell(x.hotspot_c, " &deg;C") + "</td><td>" : std::string()) +
+           (any_mem ? cell(x.mem_junction_c, " &deg;C") + "</td><td>" : std::string()) +
            cell(x.sm_mhz, " MHz") + "</td><td>" + cell(x.mem_mhz, " MHz") + "</td><td>" +
            (x.power_w < 0 ? std::string("&ndash;") : fmt("%.0f W", x.power_w)) + "</td><td>" + cell(x.fan_pct, "%") +
            "</td><td>" + html_escape(describe_reasons(x.reasons)) + "</td></tr>";

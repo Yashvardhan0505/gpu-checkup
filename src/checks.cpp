@@ -3,12 +3,14 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
 #include <set>
 #include <stdexcept>
 
+#include "gpu_db.h"
 #include "platform.h"
 #include "sim_state.h"
 
@@ -31,6 +33,20 @@ CheckResult make(const char* id, const char* title) {
   r.id = id;
   r.title = title;
   return r;
+}
+
+void metric(CheckResult& r, const char* key, const char* label, const char* unit, double value, int better,
+            double tolerance, bool relative, int decimals) {
+  Metric m;
+  m.key = key;
+  m.label = label;
+  m.unit = unit;
+  m.value = value;
+  m.better = better;
+  m.tolerance = tolerance;
+  m.relative = relative;
+  m.decimals = decimals;
+  r.metrics.push_back(m);
 }
 
 std::string mmss(double s) {
@@ -232,10 +248,25 @@ SoakStats summarize_soak(const std::vector<TelemetrySample>& s) {
       st.temp_end = x.temp_c;
     }
     if (x.fan_pct >= 0) st.fan_max = std::max(st.fan_max, x.fan_pct);
+    if (x.hotspot_c >= 0) st.hotspot_max = std::max(st.hotspot_max, x.hotspot_c);
+    if (x.mem_junction_c >= 0) st.mem_junction_max = std::max(st.mem_junction_max, x.mem_junction_c);
     if (is_loaded(x)) loaded.push_back(&x);
   }
   st.loaded_samples = (int)loaded.size();
   if (loaded.empty()) return st;
+  {
+    // Hot-spot gap: the median over the second half of the load, once the cooler
+    // has warmed up. The median keeps one odd reading from deciding it.
+    std::vector<int> gaps;
+    double t_mid = (loaded.front()->t + loaded.back()->t) / 2.0;
+    for (const TelemetrySample* x : loaded)
+      if (x->t >= t_mid && x->hotspot_c >= 0 && x->temp_c >= 0) gaps.push_back(std::max(0, x->hotspot_c - x->temp_c));  // sensors can disagree by a degree
+    if (!gaps.empty()) {
+      std::sort(gaps.begin(), gaps.end());
+      size_t n = gaps.size();
+      st.hotspot_gap = n % 2 ? gaps[n / 2] : (gaps[n / 2 - 1] + gaps[n / 2]) / 2.0;
+    }
+  }
 
   double t_first = loaded.front()->t, t_last = loaded.back()->t;
   double third = (t_last - t_first) / 3.0;
@@ -375,10 +406,116 @@ CheckResult eval_inventory(const DeviceInfo& d, const std::string& telemetry_sta
     fact(r, "Fans", d.laptop ? "run by the laptop (not reported to the GPU driver)" : "none reported");
   if (d.laptop) fact(r, "Form factor", "laptop GPU");
   fact(r, "Telemetry", telemetry_status);
+  if (d.nvml) {
+    fact(r, "Hot-spot sensor", d.hotspot_sensor ? "read through NVAPI" : "not reported");
+    if (d.mem_junction_sensor) fact(r, "Memory temperature sensor", "read through NVAPI");
+    if (!d.hotspot_sensor && !d.thermal_note.empty()) r.notes.push_back(d.thermal_note);
+  }
   if (!d.nvml)
     r.notes.push_back("NVML was not available, so clocks, temperatures, power and error counters could not be read.");
   if (d.driver_model == 0 && d.display_active == 1)
     r.notes.push_back("This GPU drives a display, so Windows keeps part of its VRAM and the VRAM test cannot cover all of it.");
+  return r;
+}
+
+CheckResult eval_identity(const DeviceInfo& d) {
+  CheckResult r = make("identity", "Card identity");
+  std::string hw = fmt("%d SMs", d.sm_count);
+  if (d.bus_width_bits > 0) hw += fmt(", %d-bit", d.bus_width_bits);
+  hw += ", " + fmt_bytes(d.total_mem);
+  fact(r, "Name the card reports", d.name);
+  fact(r, "Hardware found", fmt_cc(d.cc_major, d.cc_minor) + ", " + hw);
+  const GpuModel* m = find_gpu_model(d.name, d.laptop);
+  if (!m) {
+    r.status = Status::Info;
+    r.summary = "Model not in this tool's list; hardware: " + hw;
+    r.notes.push_back("The list covers GeForce GTX 10 to RTX 50 series cards and laptop GPUs. Compare the hardware "
+                      "above with the maker's specification page for this exact model.");
+    return r;
+  }
+  auto vstr = [](const GpuVariant& v) { return fmt("%d SMs, %d-bit, %d GB", v.sms, v.bus_bits, v.vram_gb); };
+  std::vector<std::string> configs;
+  for (const auto& v : m->variants) {
+    std::string c = vstr(v);
+    if (!contains(configs, c)) configs.push_back(c);
+  }
+  fact(r, "Model", m->display);
+  fact(r, configs.size() > 1 ? "Genuine configurations" : "Genuine configuration",
+       fmt_cc(m->cc_major, m->cc_minor) + ", " + join(configs, "; "));
+  const char* fake_vram_note =
+      "Fake cards often also claim more memory than they have. The VRAM test's address-in-address pattern "
+      "catches that: the missing memory shows up as address errors.";
+
+  if (d.cc_major != m->cc_major || d.cc_minor != m->cc_minor) {
+    r.status = Status::Fail;
+    r.summary = fmt("Reports itself as a %s, but its chip is %s; a genuine one is %s", m->display,
+                    fmt_cc(d.cc_major, d.cc_minor).c_str(), fmt_cc(m->cc_major, m->cc_minor).c_str());
+    r.notes.push_back("The name comes from the card's firmware (VBIOS), which can be edited. The architecture comes "
+                      "from the chip itself and cannot be faked. A chip from a different generation than its name "
+                      "means this is not the card it claims to be: usually an older, cheaper GPU with modified "
+                      "firmware. Do not buy it, or return it.");
+    r.notes.push_back(fake_vram_note);
+    return r;
+  }
+
+  const GpuVariant* match = nullptr;
+  double ref = 0;  // lowest reference bandwidth among the matching configurations
+  for (const auto& v : m->variants) {
+    bool ok = v.sms == d.sm_count && (d.bus_width_bits <= 0 || v.bus_bits == d.bus_width_bits) &&
+              vram_matches_nominal(d.total_mem, v.vram_gb);
+    if (!ok) continue;
+    if (!match) match = &v;
+    if (v.ref_gbps > 0 && (ref <= 0 || v.ref_gbps < ref)) ref = v.ref_gbps;
+  }
+
+  if (match) {
+    r.status = Status::Pass;
+    r.summary = std::string("Hardware matches a genuine ") + m->display + " (" + vstr(*match) + ")";
+    double spec = theoretical_mem_gbps(d);
+    if (!d.laptop && ref > 0) {
+      fact(r, "Reference memory bandwidth", fmt_gbps(ref));
+      if (spec > 0) fact(r, "This card's rated memory bandwidth", fmt_gbps(spec) + " (" + fmt_pct(spec / ref) + ")");
+      if (spec > 0 && spec < 0.85 * ref) {
+        r.status = Status::Warn;
+        r.summary = fmt("Matches a %s, but its memory is rated %s, below the %s of a reference card", m->display,
+                        fmt_gbps(spec).c_str(), fmt_gbps(ref).c_str());
+        r.notes.push_back("The memory is clocked well below the reference card. That points to a slower memory type "
+                          "than the model normally uses, or to modified or downclocked firmware (VBIOS). The memory "
+                          "bandwidth test shows what it actually delivers.");
+      }
+    }
+    return r;
+  }
+
+  // No configuration matches: describe the differences from the closest one.
+  const GpuVariant* c = &m->variants[0];
+  int min_sms = c->sms;
+  for (const auto& v : m->variants) {
+    min_sms = std::min(min_sms, v.sms);
+    int dv = std::abs(v.sms - d.sm_count), dc = std::abs(c->sms - d.sm_count);
+    if (dv < dc || (dv == dc && v.bus_bits == d.bus_width_bits && c->bus_bits != d.bus_width_bits)) c = &v;
+  }
+  std::vector<std::string> diffs;
+  if (d.sm_count != c->sms) diffs.push_back(fmt("%d SMs instead of %d", d.sm_count, c->sms));
+  if (d.bus_width_bits > 0 && d.bus_width_bits != c->bus_bits)
+    diffs.push_back(fmt("a %d-bit memory bus instead of %d-bit", d.bus_width_bits, c->bus_bits));
+  if (!vram_matches_nominal(d.total_mem, c->vram_gb))
+    diffs.push_back(fmt("%s of memory instead of %d GB", fmt_bytes(d.total_mem).c_str(), c->vram_gb));
+  r.summary = std::string("Hardware does not match a ") + m->display + ": " + join(diffs, ", ");
+  if (d.sm_count < 0.8 * min_sms) {
+    r.status = Status::Fail;
+    r.notes.push_back(fmt("This chip has far fewer SMs than any %s NVIDIA made (%d or more). The name comes from the "
+                          "card's firmware (VBIOS), which can be edited, so this is most likely a cheaper GPU sold "
+                          "as a %s.",
+                          m->display, min_sms, m->display));
+  } else {
+    r.status = Status::Warn;
+    r.notes.push_back(std::string("No ") + m->display + " configuration this tool knows matches this hardware. It "
+                      "may be a regional or OEM version missing from the list, or a card whose firmware was changed "
+                      "to show a different name. Compare it with the maker's specification page for this exact "
+                      "model.");
+  }
+  r.notes.push_back(fake_vram_note);
   return r;
 }
 
@@ -391,6 +528,8 @@ CheckResult eval_power_limit(const DeviceInfo& d) {
   }
   fact(r, "Current limit", fmt("%.0f W", d.power_limit_w));
   fact(r, "Default limit", fmt("%.0f W", d.power_default_w));
+  // Neither better nor worse, but a change explains other changes (see compare.cpp).
+  metric(r, "power_limit_w", "GPU power limit", "W", d.power_limit_w, 0, 0.05, true, 0);
   double ratio = d.power_limit_w / d.power_default_w;
   if (ratio < 0.95 && d.laptop) {
     r.status = Status::Info;
@@ -535,6 +674,19 @@ CheckResult eval_event_history(const EventLogScan& s) {
   return r;
 }
 
+// Slow transfers on a laptop with a healthy link are nearly always the laptop's GPU
+// mode or power profile, which also lower the GPU's power limit.
+static std::string laptop_slow_transfer_note(const DeviceInfo& d) {
+  std::string n = "On laptops this is nearly always the GPU mode or the power profile, not a fault: in Hybrid "
+                  "(Optimus, MSHybrid) mode or a quiet, balanced or battery profile, transfers can run at a third "
+                  "of their full speed. ";
+  if (d.display_active == 0)
+    n += "This GPU was not driving the screen during the checkup, so the laptop was in Hybrid mode. ";
+  n += "Switch the GPU mode to dGPU / Ultimate / discrete only (the MUX switch, in the maker's app or the BIOS) and "
+       "pick the Performance profile, then run the checkup again.";
+  return n;
+}
+
 CheckResult eval_pcie(const PcieResult& r0, const DeviceInfo& d, const LinkObservation& link) {
   CheckResult r = make("pcie", "PCIe link & transfer speed");
   double best = std::max(r0.h2d_gbps, r0.d2h_gbps);
@@ -546,7 +698,15 @@ CheckResult eval_pcie(const PcieResult& r0, const DeviceInfo& d, const LinkObser
   fact(r, "Host to GPU", fmt_gbps(r0.h2d_gbps));
   fact(r, "GPU to host", fmt_gbps(r0.d2h_gbps));
   fact(r, "Transfer size", fmt("%s x %d", fmt_bytes(r0.bytes).c_str(), r0.reps) +
-                               (r0.trials > 1 ? fmt(", best of %d runs", r0.trials) : std::string()));
+                               (r0.trials > 1 ? fmt(", best of %d runs", r0.trials) : std::string()) +
+                               (r0.warmup_s > 0 ? fmt(" after %.1f s of warm-up", r0.warmup_s) : std::string()));
+  auto runs_text = [](const std::vector<double>& v) {
+    std::vector<std::string> parts;
+    for (double x : v) parts.push_back(fmt("%.1f", x));
+    return join(parts, ", ") + " GB/s";
+  };
+  if (r0.h2d_runs.size() > 1) fact(r, "Runs, host to GPU", runs_text(r0.h2d_runs));
+  if (r0.d2h_runs.size() > 1) fact(r, "Runs, GPU to host", runs_text(r0.d2h_runs));
   if (link.samples > 0) fact(r, "Link under load", link_str(link.max_gen, link.max_width));
   if (d.pcie_max_gen > 0)
     fact(r, d.laptop ? "Max the driver reports (chip)" : "Best link for this GPU + slot",
@@ -560,12 +720,19 @@ CheckResult eval_pcie(const PcieResult& r0, const DeviceInfo& d, const LinkObser
   r.tile_label = "PCIe transfer";
   r.tile_value = fmt_gbps(best);
   r.tile_sub = link.samples > 0 ? link_str(link.max_gen, link.max_width) + " under load" : "best direction";
+  // PCIe speed varies more from run to run than the other measurements, and far
+  // more on laptops: a real RTX 5050 Laptop gave 21.0 and then 27.1 GB/s in the
+  // same mode a few minutes apart, as the CPU and GPU share one power budget.
+  const double pcie_tol = d.laptop ? 0.30 : 0.10;
+  metric(r, "h2d_gbps", "PCIe host to GPU", "GB/s", r0.h2d_gbps, +1, pcie_tol, true, 1);
+  metric(r, "d2h_gbps", "PCIe GPU to host", "GB/s", r0.d2h_gbps, +1, pcie_tol, true, 1);
 
   bool degraded_gen = link.samples > 0 && d.pcie_max_gen > 0 && link.max_gen < d.pcie_max_gen;
   bool narrow = link.samples > 0 && d.pcie_max_width > 0 && link.max_width < d.pcie_max_width;
   // NVML reports the chip's lane count, not how the board is wired. Many cards and
   // nearly all laptops wire 8 lanes to a 16-lane chip, so x8 alone is not a fault.
   bool very_narrow = narrow && link.max_width < 8;
+  bool lanes_by_design = false;
   double eff = theo > 0 ? best / theo : -1.0;
   const double warn_eff = d.laptop ? 0.35 : 0.5;  // laptop platforms vary more
   r.status = Status::Pass;
@@ -588,23 +755,45 @@ CheckResult eval_pcie(const PcieResult& r0, const DeviceInfo& d, const LinkObser
     }
   } else if (narrow) {
     if (d.laptop) {
-      r.summary += " (normal for a laptop)";
-      r.notes.push_back(fmt("The link runs at x%d while the chip supports x%d. Laptops usually wire the GPU with 8 "
-                            "lanes, so this is by design.", link.max_width, d.pcie_max_width));
+      lanes_by_design = true;
+      r.notes.push_back(fmt("The link runs at x%d while the driver reports up to x%d. Laptops wire the GPU with 8 "
+                            "lanes (and many laptop GPUs only have 8), so x%d is by design.",
+                            link.max_width, d.pcie_max_width, link.max_width));
     } else {
       r.notes.push_back(fmt("The link runs at x%d while the chip supports x%d. Many cards (RTX 4060 / 5060 class "
                             "and below) are built with 8 lanes, so this is normal for them. If your card's spec says "
                             "x16, reseat it and check the slot or riser.", link.max_width, d.pcie_max_width));
     }
   }
+  // A wide spread between runs means the platform was still changing speed (power
+  // states, background work), so the best run is a better guide than any one run.
+  double lo = 0, hi = 0;
+  for (const auto* runs : {&r0.h2d_runs, &r0.d2h_runs})
+    if (runs->size() > 1) {
+      auto mm = std::minmax_element(runs->begin(), runs->end());
+      if (hi == 0 || *mm.first / *mm.second < lo / hi) {
+        lo = *mm.first;
+        hi = *mm.second;
+      }
+    }
+  if (hi > 0 && lo < 0.8 * hi)
+    r.notes.push_back(fmt("The speed varied between runs, from %.1f to %.1f GB/s, so the platform was still changing "
+                          "speed during the test. On laptops that is usually power saving (CPU, memory or the link "
+                          "waking up) or background work; the best run is the one reported.",
+                          lo, hi));
   if (eff >= 0 && eff < 0.25) {
     r.status = Status::Fail;
     r.notes.push_back("Transfers ran at under a quarter of the link's theoretical speed.");
   } else if (eff >= 0 && eff < warn_eff && r.status == Status::Pass) {
     r.status = Status::Warn;
-    r.notes.push_back("Transfers ran well below the link's theoretical speed. Other devices sharing the link "
-                      "or a slow platform (Thunderbolt enclosures, some laptops) can explain this.");
+    r.notes.push_back(d.laptop ? "Transfers ran well below the link's theoretical speed."
+                               : "Transfers ran well below the link's theoretical speed. Other devices sharing the "
+                                 "link or a slow platform (Thunderbolt enclosures) can explain this.");
   }
+  if (d.laptop && eff >= 0 && eff < warn_eff)
+    r.notes.push_back(laptop_slow_transfer_note(d));
+  // "x8 is normal" next to a warning reads as a contradiction, so it only goes on a pass.
+  if (lanes_by_design && r.status == Status::Pass) r.summary += " (x8 is normal for a laptop)";
   if (d.pcie_gpu_max_gen > 0 && d.pcie_max_gen > 0 && d.pcie_gpu_max_gen > d.pcie_max_gen)
     r.notes.push_back(fmt("The GPU supports Gen%d but this %s tops out at Gen%d. That is a platform "
                           "limit, not a fault.", d.pcie_gpu_max_gen, d.laptop ? "laptop" : "slot or platform",
@@ -624,6 +813,7 @@ CheckResult eval_mem_bandwidth(const BandwidthResult& b, const DeviceInfo& d, do
   r.tile_label = "Memory bandwidth";
   r.tile_value = fmt_gbps(b.copy_gbps);
   r.tile_sub = theo > 0 ? fmt_pct(b.copy_gbps / theo) + " of spec" : "copy kernel";
+  metric(r, "copy_gbps", "Memory bandwidth", "GB/s", b.copy_gbps, +1, 0.05, true, 0);
   if (theo <= 0) {
     r.status = Status::Info;
     r.summary = fmt_gbps(b.copy_gbps) + " (spec unknown without NVML)";
@@ -658,6 +848,8 @@ CheckResult eval_fp32(const FlopsResult& f, const DeviceInfo& d, double avg_sm_m
   r.tile_label = "FP32 compute";
   r.tile_value = fmt("%.1f TFLOPS", f.tflops);
   r.tile_sub = "FMA kernel";
+  metric(r, "tflops", "FP32 throughput", "TFLOPS", f.tflops, +1, 0.05, true, 2);
+  if (avg_sm_mhz > 0) metric(r, "sm_mhz", "SM clock (FP32 test)", "MHz", avg_sm_mhz, 0, 0.05, true, 0);
   if (avg_sm_mhz <= 0) {
     r.status = Status::Info;
     r.summary = fmt("%.2f TFLOPS (clock unknown without NVML)", f.tflops);
@@ -703,6 +895,8 @@ CheckResult eval_exact(const ExactResult& x, const DeviceInfo& d, const char* id
   fact(r, "Work units", fmt("%d", x.units));
   fact(r, "SMs covered", d.sm_count > 0 ? fmt("%d of %d", x.sms_seen, d.sm_count) : fmt("%d", x.sms_seen));
   fact(r, "Values checked", fmt("%lld", x.values_checked));
+  metric(r, "mismatches", std::string(id) == "tensor" ? "Tensor-core wrong results" : "FP32 wrong results", "",
+         (double)x.mismatches, -1, 0.5, false, 0);
   if (x.mismatches > 0) {
     std::vector<std::string> sms;
     for (size_t i = 0; i < x.bad_smids.size() && i < 8; ++i) sms.push_back(fmt("%u", x.bad_smids[i]));
@@ -731,6 +925,9 @@ CheckResult eval_vram(const VramRunResult& v, const DeviceInfo& d, bool hot, uns
   fact(r, "Time", fmt("%.1f s", v.seconds));
   for (const auto& f : v.families)
     fact(r, f.family, f.errors ? fmt("%llu errors", f.errors) : std::string("ok"));
+  metric(r, "errors", hot ? "VRAM errors (hot)" : "VRAM errors", "", (double)v.total_errors, -1, 0.5, false, 0);
+  if (!hot && !v.simulated)
+    metric(r, "tested_gb", "VRAM tested", "GB", (double)v.bytes_tested / (double)(1ull << 30), +1, 0.05, true, 1);
   if (!hot) {
     r.tile_label = "VRAM tested";
     r.tile_value = fmt_bytes(v.bytes_tested);
@@ -796,12 +993,26 @@ CheckResult eval_vram(const VramRunResult& v, const DeviceInfo& d, bool hot, uns
   return r;
 }
 
+// Hot spot minus GPU temperature: 10-20 C is normal; over 25 C means the cooler is
+// not in good contact with part of the die.
+constexpr int kHotspotGapWarnC = 25;
+constexpr int kHotspotWarnC = 100;
+constexpr int kMemJunctionWarnC = 100;
+
 CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo& d, bool have_telemetry) {
   CheckResult r = make("soak", "Heat test");
   fact(r, "Duration", mmss(run.ran_s) + (run.ran_s + 0.5 < run.requested_s ? " of " + mmss(run.requested_s) : ""));
   fact(r, "Load", fmt("%d FP32 FMA launches (%.0f ms each) plus memory sweeps", run.steps, run.avg_step_ms));
   if (run.max_temp_limit > 0) fact(r, "Safety stop at", fmt("%d C", run.max_temp_limit));
   if (st.temp_max >= 0) fact(r, "Temperature", fmt("%d C at start, %d C max, %d C at end", st.temp_start, st.temp_max, st.temp_end));
+  if (st.hotspot_max >= 0) {
+    std::string h = fmt("%d C max", st.hotspot_max);
+    if (st.hotspot_gap >= 0) h += fmt(", %.0f C above the GPU temperature under load", st.hotspot_gap);
+    fact(r, "Hot spot", h);
+  } else if (have_telemetry && st.temp_max >= 0) {
+    fact(r, "Hot spot", d.hotspot_sensor ? "no valid readings" : "not reported (see GPU details)");
+  }
+  if (st.mem_junction_max >= 0) fact(r, "Memory junction", fmt("%d C max", st.mem_junction_max));
   if (st.sm_first > 0 && st.sm_last > 0) fact(r, "SM clock", fmt("%.0f MHz first third, %.0f MHz last third", st.sm_first, st.sm_last));
   if (st.slow_seconds >= 1.0) fact(r, "Time in a power-saving state", mmss(st.slow_seconds));
   if (st.power_avg >= 0) {
@@ -822,7 +1033,24 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
     r.tile_label = "Peak temperature";
     r.tile_value = fmt("%d \xC2\xB0""C", st.temp_max);
     r.tile_sub = "heat test, " + mmss(run.ran_s);
+    if (st.hotspot_max >= 0) r.tile_sub += fmt(", hot spot %d \xC2\xB0""C", st.hotspot_max);
   }
+  metric(r, "ran_s", "Heat test length", "s", run.ran_s, 0, 0.2, true, 0);
+  // Where the test started matters for the peak: a GPU that is already warm peaks higher.
+  if (st.temp_start >= 0)
+    metric(r, "temp_start_c", "Heat test starting temperature", "C", st.temp_start, 0, 5, false, 0);
+  if (st.temp_max >= 0) metric(r, "temp_max_c", "Heat test peak temperature", "C", st.temp_max, -1, 3, false, 0);
+  if (st.hotspot_max >= 0) metric(r, "hotspot_max_c", "Heat test peak hot spot", "C", st.hotspot_max, -1, 3, false, 0);
+  if (st.hotspot_gap >= 0)
+    metric(r, "hotspot_gap_c", "Hot spot above GPU temperature", "C", st.hotspot_gap, -1, 3, false, 0);
+  if (st.mem_junction_max >= 0)
+    metric(r, "mem_junction_max_c", "Heat test peak memory temperature", "C", st.mem_junction_max, -1, 3, false, 0);
+  if (st.sm_last > 0) metric(r, "sm_mhz_end", "Heat test SM clock (last third)", "MHz", st.sm_last, +1, 0.05, true, 0);
+  if (st.power_avg >= 0) metric(r, "power_avg_w", "Heat test average power", "W", st.power_avg, 0, 0.10, true, 0);
+  if (st.fan_max >= 0) metric(r, "fan_max_pct", "Heat test peak fan speed", "%", st.fan_max, -1, 10, false, 0);
+  if (st.reason_samples > 0)
+    metric(r, "thermal_pct", "Heat test time thermally throttled", "%", st.frac_thermal * 100.0, -1, 5, false, 0);
+  metric(r, "hot_mismatches", "Wrong results while hot", "", (double)run.hot_mismatches, -1, 0.5, false, 0);
 
   std::vector<std::string> warns;
   if (run.hot_mismatches > 0) {
@@ -844,7 +1072,9 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
     r.summary = fmt("Ran %s of load; no temperature data without NVML", mmss(run.ran_s).c_str());
     return r;
   }
-  if (run.aborted_temp)
+  if (run.aborted_hotspot)
+    warns.push_back(fmt("Stopped early: the hot spot reached %d C (safety limit %d C).", st.hotspot_max, kHotspotStopC));
+  else if (run.aborted_temp)
     warns.push_back(fmt("Stopped early at %d C (safety limit %d C).", st.temp_max, run.max_temp_limit));
   if (st.frac_thermal > 0.02)
     warns.push_back(fmt("The GPU throttled for heat %s of the time.", fmt_pct(st.frac_thermal).c_str()));
@@ -857,6 +1087,20 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
   if (st.sm_first > 0 && st.sm_last > 0 && st.sm_last < 0.85 * st.sm_first)
     warns.push_back(fmt("Clocks fell %.0f%% from the start to the end of the test.",
                         (1.0 - st.sm_last / st.sm_first) * 100.0));
+  if (st.hotspot_gap > kHotspotGapWarnC) {
+    warns.push_back(fmt("The hot spot ran %.0f C above the GPU temperature (up to %d C is normal).", st.hotspot_gap,
+                        kHotspotGapWarnC));
+    // The explanation goes straight after the warning, whether that ends up the summary or a note.
+    warns.push_back("A big gap between the hot spot and the GPU temperature means the cooler is not drawing heat "
+                    "evenly from the chip. Dried or pumped-out thermal paste, or a cooler that sits unevenly, are "
+                    "the usual causes; a repaste usually fixes it.");
+  }
+  if (st.hotspot_max >= kHotspotWarnC && !run.aborted_hotspot)
+    warns.push_back(fmt("The hot spot reached %d C. NVIDIA GPUs start slowing themselves down a little above "
+                        "100 C.", st.hotspot_max));
+  if (st.mem_junction_max >= kMemJunctionWarnC)
+    warns.push_back(fmt("The memory reached %d C. GDDR6X and GDDR7 memory slows itself down at about 105-110 C; "
+                        "worn or missing thermal pads on the memory chips are the usual cause.", st.mem_junction_max));
   if (!warns.empty() && st.fan_max >= 95)
     warns.push_back("The fans were at full speed, so the cooler is not keeping up: dust, dried thermal paste or "
                     "pads, or poor case airflow are the usual causes.");
@@ -885,8 +1129,10 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
     for (size_t i = 1; i < warns.size(); ++i) r.notes.push_back(warns[i]);
   } else {
     r.status = Status::Pass;
+    std::string peak = st.hotspot_max >= 0 ? fmt("Peak %d C (hot spot %d C)", st.temp_max, st.hotspot_max)
+                                           : fmt("Peak %d C", st.temp_max);
     r.summary = st.temp_max >= 0
-                    ? fmt("Peak %d C, clocks held at %.0f MHz, no thermal throttling", st.temp_max,
+                    ? fmt("%s, clocks held at %.0f MHz, no thermal throttling", peak.c_str(),
                           st.sm_last > 0 ? st.sm_last : st.sm_first)
                     : std::string("Completed without problems");
     if (saving) r.summary += fmt("; %s in a power-saving state (see details)", mmss(st.slow_seconds).c_str());
@@ -1126,20 +1372,11 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
 
   // ---- configuration
   emit(eval_inventory(d, rep.telemetry_status));
+  emit(eval_identity(d));
   emit(eval_power_limit(d));
   ErrorCounters before;
   if (have_tel) before = tel.counters();
   emit(eval_mem_errors(before, have_tel));
-  if (!skip("events")) {
-    if (rep.simulated) {
-      CheckResult r = make("event_history", "Driver error history");
-      r.status = Status::Skip;
-      r.summary = "Not scanned in simulation mode";
-      emit(r);
-    } else {
-      emit(eval_event_history(scan_driver_events(30LL * 24 * 3600 * 1000)));
-    }
-  }
 
   // ---- transfers and throughput
   if (!skip("pcie"))
@@ -1278,6 +1515,10 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
           run.aborted_temp = true;
           break;
         }
+        if (have_last && have_tel && last.hotspot_c >= kHotspotStopC) {
+          run.aborted_temp = run.aborted_hotspot = true;
+          break;
+        }
         auto now = clk::now();
         if (now >= next_check) {
           hot_check((uint32_t)run.hot_checks);
@@ -1288,6 +1529,8 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
           std::string line = fmt("Heat test %s / %s", mmss(el).c_str(), mmss(opt.soak_seconds).c_str());
           if (have_last) {
             if (last.temp_c >= 0) line += fmt(" | %d C", last.temp_c);
+            if (last.hotspot_c >= 0) line += fmt(" (hot spot %d C)", last.hotspot_c);
+            if (last.mem_junction_c >= 0) line += fmt(" | memory %d C", last.mem_junction_c);
             if (last.sm_mhz >= 0) line += fmt(" | %d MHz", last.sm_mhz);
             if (last.power_w >= 0) line += fmt(" | %.0f W", last.power_w);
             if (last.fan_pct >= 0) line += fmt(" | fan %d%%", last.fan_pct);
@@ -1333,6 +1576,22 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
     if (relevant) emit(eval_power_source(power_start, power_end, battery_seen, d.laptop));
   }
 
+  // ---- driver error history. Scanned after the GPU tests, so querying 30 days of the
+  // event log cannot get in the way of the speed measurements. The window ends where
+  // the "during the checkup" scan below starts, so no event is counted twice.
+  // Both scans split at 5 s before the checkup started, worked out when each one runs.
+  auto since_start_ms = [&]() { return (long long)(secs_since(t_start) * 1000.0) + 5000; };
+  if (!skip("events")) {
+    if (rep.simulated) {
+      CheckResult r = make("event_history", "Driver error history");
+      r.status = Status::Skip;
+      r.summary = "Not scanned in simulation mode";
+      emit(r);
+    } else {
+      emit(eval_event_history(scan_driver_events(30LL * 24 * 3600 * 1000, since_start_ms())));
+    }
+  }
+
   // ---- errors that appeared while we ran
   {
     ErrorCounters after;
@@ -1340,7 +1599,7 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
     EventLogScan during;
     bool have_events = false;
     if (!rep.simulated && !skip("events")) {
-      during = scan_driver_events((long long)(secs_since(t_start) * 1000.0) + 5000);
+      during = scan_driver_events(since_start_ms());
       have_events = during.supported && during.ok;
     }
     emit(eval_run_errors(before, after, have_tel, during, have_events));

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 # Type-checks the Windows-only code paths (console, Ctrl+C, NVML loading via
-# LoadLibrary, event-log scan) with clang on Linux, against the stand-in
+# LoadLibrary, NVAPI sensors, event-log scan) with clang on Linux, against the stand-in
 # headers in tools/mock_win. Standard headers are included first, then _WIN32
 # is defined, so only our own #ifdef _WIN32 branches switch over.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-for f in platform eventlog telemetry_nvml; do
+for f in platform eventlog telemetry_nvml nvapi_thermal; do
   cat > "$tmp/$f.cpp" <<CPP
 #include <algorithm>
 #include <atomic>

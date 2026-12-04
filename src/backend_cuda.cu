@@ -7,6 +7,7 @@
 #include <mma.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <set>
 #include <stdexcept>
@@ -252,27 +253,33 @@ class CudaBackend : public Backend {
     check(cudaMalloc(&dbuf.p, bytes), "cudaMalloc");
     std::memset(h.p, 0x5A, bytes);
     EventPair ev;
-    // Warm up: wakes the link from its idle power state.
-    check(cudaMemcpy(dbuf.p, h.p, bytes, cudaMemcpyHostToDevice), "cudaMemcpy H2D");
-    check(cudaMemcpy(h.p, dbuf.p, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
     PcieResult r;
     r.bytes = bytes;
     r.reps = reps;
-    r.trials = 3;
-    // Best of three runs per direction: a laptop or desktop can stall one run for a moment
+    r.trials = 5;
+    // Warm up for a full second, both directions. Laptops in particular take a while to
+    // bring the link, CPU and memory out of their power-saving states: one copy each way
+    // was not enough, and the first run of a session measured lowest.
+    auto w0 = std::chrono::steady_clock::now();
+    int warm = 0;
+    do {
+      check(cudaMemcpy(dbuf.p, h.p, bytes, cudaMemcpyHostToDevice), "cudaMemcpy H2D");
+      check(cudaMemcpy(h.p, dbuf.p, bytes, cudaMemcpyDeviceToHost), "cudaMemcpy D2H");
+      r.warmup_s = std::chrono::duration<double>(std::chrono::steady_clock::now() - w0).count();
+    } while (++warm < 2 || r.warmup_s < 1.0);
+    // Best of five runs per direction: a laptop or desktop can stall one run for a moment
     // (CPU power states, background work), which would make a healthy link look slow.
-    for (int t = 0; t < r.trials; ++t) {
-      check(cudaEventRecord(ev.a, 0), "cudaEventRecord");
-      for (int i = 0; i < reps; ++i)
-        check(cudaMemcpyAsync(dbuf.p, h.p, bytes, cudaMemcpyHostToDevice, 0), "cudaMemcpyAsync H2D");
-      r.h2d_gbps = std::max(r.h2d_gbps, gbps((double)bytes * reps, elapsed(ev)));
-    }
-    for (int t = 0; t < r.trials; ++t) {
-      check(cudaEventRecord(ev.a, 0), "cudaEventRecord");
-      for (int i = 0; i < reps; ++i)
-        check(cudaMemcpyAsync(h.p, dbuf.p, bytes, cudaMemcpyDeviceToHost, 0), "cudaMemcpyAsync D2H");
-      r.d2h_gbps = std::max(r.d2h_gbps, gbps((double)bytes * reps, elapsed(ev)));
-    }
+    // Every run is kept so the report can show how much they varied.
+    auto timed = [&](cudaMemcpyKind kind, void* dst, const void* src, std::vector<double>& runs) {
+      for (int t = 0; t < r.trials; ++t) {
+        check(cudaEventRecord(ev.a, 0), "cudaEventRecord");
+        for (int i = 0; i < reps; ++i) check(cudaMemcpyAsync(dst, src, bytes, kind, 0), "cudaMemcpyAsync");
+        runs.push_back(gbps((double)bytes * reps, elapsed(ev)));
+      }
+      return *std::max_element(runs.begin(), runs.end());
+    };
+    r.h2d_gbps = timed(cudaMemcpyHostToDevice, dbuf.p, h.p, r.h2d_runs);
+    r.d2h_gbps = timed(cudaMemcpyDeviceToHost, h.p, dbuf.p, r.d2h_runs);
     return r;
   }
 

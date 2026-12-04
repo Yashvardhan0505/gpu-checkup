@@ -17,6 +17,8 @@ static const char kReportCss1[] = R"CSS(
   --axis: #c3cad1;
   --border: rgba(27, 33, 38, 0.12);
   --series-1: #257de0;
+  --series-2: #d9541a;
+  --series-3: #7b52d6;
   --good: #0aac23;
   --warning: #fbb315;
   --serious: #f18a59;
@@ -53,6 +55,8 @@ static const char kReportCss1[] = R"CSS(
     --axis: #434c54;
     --border: rgba(255, 255, 255, 0.10);
     --series-1: #338ced;
+    --series-2: #f0884a;
+    --series-3: #a58bf2;
     --good-wash: rgba(10, 172, 35, 0.20);
     --warning-wash: rgba(251, 179, 21, 0.16);
     --serious-wash: rgba(241, 138, 89, 0.18);
@@ -75,6 +79,8 @@ static const char kReportCss1[] = R"CSS(
   --axis: #434c54;
   --border: rgba(255, 255, 255, 0.10);
   --series-1: #338ced;
+  --series-2: #f0884a;
+  --series-3: #a58bf2;
   --good-wash: rgba(10, 172, 35, 0.20);
   --warning-wash: rgba(251, 179, 21, 0.16);
   --serious-wash: rgba(241, 138, 89, 0.18);
@@ -350,6 +356,12 @@ table { border-collapse: collapse; }
 .g-area { fill: var(--series-1); fill-opacity: 0.10; stroke: none; }
 .g-line { fill: none; stroke: var(--series-1); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .g-dot { fill: var(--series-1); stroke: var(--surface-1); stroke-width: 2; }
+.g-line.s2 { stroke: var(--series-2); }
+.g-line.s3 { stroke: var(--series-3); stroke-dasharray: 5 3; }
+.g-dot.s2 { fill: var(--series-2); }
+.g-dot.s3 { fill: var(--series-3); }
+.chart .legend { font-size: 12px; fill: var(--text-secondary); }
+.chart .halo { paint-order: stroke; stroke: var(--surface-1); stroke-width: 4px; stroke-linejoin: round; }
 .g-ref { stroke: var(--axis); stroke-width: 1.5; }
 .g-ref-warn { stroke: var(--warning); stroke-width: 1.5; }
 .g-cross { stroke: var(--text-secondary); stroke-width: 1; }
@@ -384,6 +396,20 @@ table { border-collapse: collapse; }
   border-bottom: 1px solid var(--grid);
 }
 .data td { padding: 4px 10px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+/* ---- --compare: before / after */
+.cmp { display: inline-block; padding: 1px 9px; border-radius: 999px; font-size: 12.5px; font-weight: 600; }
+.cmp.worse { background: var(--critical-wash); }
+.cmp.better { background: var(--good-wash); }
+.cmp.same { color: var(--text-secondary); padding-left: 0; }
+.cmp-counts { margin: 6px 0 10px; font-size: 14px; color: var(--text-secondary); }
+.cmp-counts .cmp { color: var(--text-primary); }
+.cmp-status { list-style: none; padding: 0; margin: 8px 0 12px; }
+.cmp-status li { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; padding: 6px 0; border-bottom: 1px solid var(--grid); }
+.cmp-status .check-title { min-width: 220px; }
+#compare .scroll { max-height: none; }
+.cmp-table tbody th { position: static; background: none; font-weight: 500; border-bottom: 1px solid var(--grid); }
+.cmp-table tr.worse th { box-shadow: inset 3px 0 0 var(--critical); }
+.cmp-table tr.better th { box-shadow: inset 3px 0 0 var(--good); }
 footer { margin-top: 56px; padding-top: 16px; border-top: 1px solid var(--grid); font-size: 13px; color: var(--text-secondary); }
 footer p { margin: 4px 0; max-width: 80ch; }
 @media (min-width: 761px) {
@@ -440,6 +466,7 @@ static const char kReportJs1[] = R"JS(
   var specs = [
     // minSpan keeps normal sensor jitter from filling the whole plot height.
     { id: "chart-temp", key: "temp", title: "GPU temperature", unit: DEG, minSpan: function () { return 20; },
+      extra: [{ key: "hotspot", label: "hot spot", cls: "s2" }, { key: "memj", label: "memory", cls: "s3" }],
       ref: lim.slowdown_c > 0 ? { y: lim.slowdown_c, label: "slowdown " + lim.slowdown_c + " " + DEG, warn: true } : null },
     { id: "chart-sm", key: "sm", title: "SM clock", unit: "MHz", minSpan: function (hi) { return 0.25 * hi; }, ref: null },
     { id: "chart-power", key: "power", title: "Board power", unit: "W", minSpan: function (hi) { return 0.3 * hi; },
@@ -489,13 +516,28 @@ static const char kReportJs1[] = R"JS(
       var vals = D[sp.key] || [];
       var finite = vals.filter(function (x) { return x !== null; });
       if (!finite.length) { host.style.display = "none"; return; }
-      var W = Math.max(300, host.clientWidth), H = 176;
+      // Extra lines on the same axes (hot spot and memory on the temperature chart).
+      var extras = (sp.extra || []).filter(function (e) {
+        return D[e.key] && D[e.key].some(function (x) { return x !== null; });
+      });
+      var all = finite.slice();
+      extras.forEach(function (e) {
+        D[e.key].forEach(function (x) { if (x !== null) all.push(x); });
+      });
+      var W = Math.max(300, host.clientWidth), H = 176;  // H grows when the legend needs a row
       var m = { l: 50, r: 70, t: 28, b: 26 };
-      var lo = Math.min.apply(null, finite), hi = Math.max.apply(null, finite);
+      // A legend that does not fit beside the title gets its own row (rough text widths).
+      var legendW = 0;
+      extras.forEach(function (e) { legendW += 34 + 6.5 * e.label.length; });
+      if (extras.length) legendW += 34 + 6.5 * 3;
+      var legendRow = extras.length && 8.5 * 18 + legendW + 16 > W ? 2 : 1;
+      if (legendRow === 2) { m.t += 20; H += 20; }
+      host.style.height = H + "px";
+      var lo = Math.min.apply(null, all), hi = Math.max.apply(null, all);
       if (sp.ref) { lo = Math.min(lo, sp.ref.y); hi = Math.max(hi, sp.ref.y); }
       var span = Math.max(2, sp.minSpan ? sp.minSpan(hi) : 0);
       if (hi - lo < span) { var mid = (hi + lo) / 2; lo = mid - span / 2; hi = mid + span / 2; }
-      if (lo < 0 && Math.min.apply(null, finite) >= 0) { hi -= lo; lo = 0; }
+      if (lo < 0 && Math.min.apply(null, all) >= 0) { hi -= lo; lo = 0; }
       var pad = (hi - lo) * 0.08;
       var step = niceStep(hi - lo + 2 * pad, 4);
       var y0 = Math.floor((lo - pad) / step) * step, y1 = Math.ceil((hi + pad) / step) * step;
@@ -504,7 +546,18 @@ static const char kReportJs1[] = R"JS(
       var X = function (t) { return m.l + (t - tMin) / (tMax - tMin) * pw; };
       var Y = function (y) { return m.t + (1 - (y - y0) / (y1 - y0)) * ph; };
       var svg = mk("svg", { width: W, height: H, viewBox: "0 0 " + W + " " + H, "aria-hidden": "true", focusable: "false" }, host);
-      mk("text", { x: 0, y: 14, "class": "chart-title" }, svg).textContent = sp.title + " (" + sp.unit + ")";
+      mk("text", { x: 0, y: 14, "class": "chart-title" }, svg).textContent =
+        (extras.length ? "Temperatures" : sp.title) + " (" + sp.unit + ")";
+      if (extras.length) {  // legend, right-aligned on the title row
+        var keys = [{ label: "GPU", cls: "" }].concat(extras), lx = W - m.r + 60, ly = legendRow === 2 ? 34 : 14;
+        for (var k = keys.length - 1; k >= 0; k--) {
+          var lt = mk("text", { x: lx, y: ly, "text-anchor": "end", "class": "legend" }, svg);
+          lt.textContent = keys[k].label;
+          var tw = lt.getComputedTextLength ? lt.getComputedTextLength() : 7 * keys[k].label.length;
+          mk("line", { x1: lx - tw - 22, x2: lx - tw - 6, y1: ly - 4, y2: ly - 4, "class": "g-line " + keys[k].cls }, svg);
+          lx -= tw + 34;
+        }
+      }
       for (var g = y0; g <= y1 + step / 2; g += step) {
         var gy = Math.round(Y(g)) + 0.5;
         mk("line", { x1: m.l, x2: W - m.r, y1: gy, y2: gy, "class": g === y0 ? "g-axis" : "g-grid" }, svg);
@@ -517,7 +570,8 @@ static const char kReportJs1[] = R"JS(
       if (sp.ref) {
         var ry = Math.round(Y(sp.ref.y)) + 0.5;
         mk("line", { x1: m.l, x2: W - m.r, y1: ry, y2: ry, "class": sp.ref.warn ? "g-ref-warn" : "g-ref" }, svg);
-        mk("text", { x: W - m.r, y: ry - 5, "text-anchor": "end" }, svg).textContent = sp.ref.label;
+        // With extra lines the limit is labelled as the GPU's, under the line on the left, clear of the hot spot.
+        if (!extras.length) mk("text", { x: W - m.r, y: ry - 5, "text-anchor": "end" }, svg).textContent = sp.ref.label;
       }
       var line = "", area = "", seg = [];
       var base = Y(y0);
@@ -541,11 +595,36 @@ static const char kReportJs1[] = R"JS(
       while (li > 0 && (vals[li] === null || vals[li] === undefined)) li--;
       var ex = X(D.t[li]), ey = Y(vals[li]);
       mk("circle", { cx: ex, cy: ey, r: 4, "class": "g-dot" }, svg);
-      mk("text", { x: ex + 9, y: ey + 4, "class": "end-label" }, svg).textContent = fmtNum(vals[li]) + " " + sp.unit;
+      var ends = [{ y: ey, text: fmtNum(vals[li]) + " " + sp.unit }];
+      var lines = [];
+      extras.forEach(function (e) {
+        var ev = D[e.key], d = "", started = false;
+        for (var i = 0; i < N; i++) {
+          if (ev[i] === null || ev[i] === undefined) { started = false; continue; }
+          d += (started ? "L" : "M") + X(D.t[i]).toFixed(1) + "," + Y(ev[i]).toFixed(1);
+          started = true;
+        }
+        mk("path", { d: d, "class": "g-line " + e.cls }, svg);
+        var j = N - 1;
+        while (j > 0 && (ev[j] === null || ev[j] === undefined)) j--;
+        if (ev[j] !== null && ev[j] !== undefined) {
+          mk("circle", { cx: X(D.t[j]), cy: Y(ev[j]), r: 4, "class": "g-dot " + e.cls }, svg);
+          ends.push({ y: Y(ev[j]), text: fmtNum(ev[j]) + " " + sp.unit });
+        }
+        lines.push({ vals: ev, dot: mk("circle", { cx: 0, cy: 0, r: 4, "class": "g-dot " + e.cls, visibility: "hidden" }, svg) });
+      });
+      // End labels, pushed apart so they do not overlap.
+      ends.sort(function (a, b) { return a.y - b.y; });
+      for (var q = 1; q < ends.length; q++) if (ends[q].y < ends[q - 1].y + 14) ends[q].y = ends[q - 1].y + 14;
+      ends.forEach(function (e) {
+        mk("text", { x: ex + 9, y: e.y + 4, "class": "end-label" }, svg).textContent = e.text;
+      });
+      if (sp.ref && extras.length)  // drawn last, with a halo, so it reads over the lines
+        mk("text", { x: m.l + 6, y: Math.round(Y(sp.ref.y)) + 14, "class": "halo" }, svg).textContent = "GPU " + sp.ref.label;
       var cross = mk("line", { x1: 0, x2: 0, y1: m.t, y2: H - m.b, "class": "g-cross", visibility: "hidden" }, svg);
       var hdot = mk("circle", { cx: 0, cy: 0, r: 4, "class": "g-dot", visibility: "hidden" }, svg);
       var hit = mk("rect", { x: m.l - 6, y: 0, width: pw + 12, height: H, fill: "transparent" }, svg);
-      var chart = { sp: sp, host: host, svg: svg, X: X, Y: Y, cross: cross, hdot: hdot, vals: vals, m: m, pw: pw };
+      var chart = { sp: sp, host: host, svg: svg, X: X, Y: Y, cross: cross, hdot: hdot, vals: vals, m: m, pw: pw, lines: lines };
       charts.push(chart);
       hit.addEventListener("pointermove", function (ev) {
         var rect = svg.getBoundingClientRect();
@@ -587,21 +666,24 @@ static const char kReportJs2[] = R"JS(
       c.cross.setAttribute("x1", x);
       c.cross.setAttribute("x2", x);
       c.cross.setAttribute("visibility", "visible");
-      var v = c.vals[i];
-      if (v === null || v === undefined) {
-        c.hdot.setAttribute("visibility", "hidden");
-      } else {
-        c.hdot.setAttribute("cx", x);
-        c.hdot.setAttribute("cy", c.Y(v));
-        c.hdot.setAttribute("visibility", "visible");
-      }
+      [{ vals: c.vals, dot: c.hdot }].concat(c.lines).forEach(function (l) {
+        var v = l.vals[i];
+        if (v === null || v === undefined) {
+          l.dot.setAttribute("visibility", "hidden");
+        } else {
+          l.dot.setAttribute("cx", x);
+          l.dot.setAttribute("cy", c.Y(v));
+          l.dot.setAttribute("visibility", "visible");
+        }
+      });
     });
     while (tip.firstChild) tip.removeChild(tip.firstChild);
     var head = document.createElement("div");
     head.className = "tt-time";
     head.textContent = mmssTenths(D.t[i]) + " into the test";
     tip.appendChild(head);
-    var rows = [["temp", "Temperature", " " + DEG], ["sm", "SM clock", " MHz"], ["power", "Power", " W"], ["fan", "Fan", "%"]];
+    var rows = [["temp", "Temperature", " " + DEG], ["hotspot", "Hot spot", " " + DEG], ["memj", "Memory", " " + DEG],
+                ["sm", "SM clock", " MHz"], ["power", "Power", " W"], ["fan", "Fan", "%"]];
     rows.forEach(function (r) {
       var v = D[r[0]] ? D[r[0]][i] : null;
       if (v !== null && v !== undefined) addRow(fmtNum(v) + r[2], r[1]);
@@ -623,6 +705,7 @@ static const char kReportJs2[] = R"JS(
     charts.forEach(function (c) {
       c.cross.setAttribute("visibility", "hidden");
       c.hdot.setAttribute("visibility", "hidden");
+      c.lines.forEach(function (l) { l.dot.setAttribute("visibility", "hidden"); });
     });
     tip.hidden = true;
     current = -1;

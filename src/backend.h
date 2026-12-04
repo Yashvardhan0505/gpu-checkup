@@ -18,6 +18,8 @@ struct PcieResult {
   size_t bytes = 0;
   int reps = 0;    // transfers per run
   int trials = 1;  // timed runs per direction
+  std::vector<double> h2d_runs, d2h_runs;  // every timed run, in order
+  double warmup_s = 0;                     // untimed transfers before the timed runs
 };
 
 struct BandwidthResult {

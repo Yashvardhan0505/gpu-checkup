@@ -26,7 +26,9 @@ struct EventLogScan {
   std::vector<DriverEvent> recent;                   // newest first, at most 8
 };
 
-EventLogScan scan_driver_events(long long window_ms);
+// Events from the window_ms before (now - skip_newest_ms). skip_newest_ms leaves out
+// the newest events, e.g. the ones the "during the checkup" scan already covers.
+EventLogScan scan_driver_events(long long window_ms, long long skip_newest_ms = 0);
 
 // Portable helpers (unit-tested on every platform).
 bool parse_event_xml(const std::string& xml, DriverEvent& out);

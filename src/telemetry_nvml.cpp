@@ -5,9 +5,11 @@
 // executable free of a link-time dependency on nvml.lib, lets it run on drivers
 // that lack newer functions, and means the build does not care which nvml.h
 // version the CUDA Toolkit ships. All signatures below match the public NVML API.
+#include <chrono>
 #include <cstring>
 #include <string>
 
+#include "nvapi_thermal.h"
 #include "telemetry.h"
 
 #ifdef _WIN32
@@ -181,6 +183,10 @@ class NvmlTelemetry : public Telemetry {
       info.display_active = act;
     if (get(api_.DeviceGetNumFans, v)) info.num_fans = (int)v;
     if (info.bus_width_bits <= 0 && get(api_.DeviceGetMemoryBusWidth, v)) info.bus_width_bits = (int)v;
+    int edge = -1;
+    if (api_.DeviceGetTemperature && api_.DeviceGetTemperature(dev_, NVML_TEMPERATURE_GPU, &v) == NVML_SUCCESS)
+      edge = (int)v;
+    thermal_.open(info, edge);
   }
 
   TelemetrySample sample() override {
@@ -204,6 +210,19 @@ class NvmlTelemetry : public Telemetry {
       s.util_pct = (int)u.gpu;
     if (get(api_.DeviceGetCurrPcieLinkGeneration, v)) s.pcie_gen = (int)v;
     if (get(api_.DeviceGetCurrPcieLinkWidth, v)) s.pcie_width = (int)v;
+    // NVAPI's sensor call is slower than NVML's; the short tests sample every 20-50 ms
+    // for clocks and link state, so the extra sensors are read at most every 400 ms.
+    if (thermal_.ready()) {
+      auto now = std::chrono::steady_clock::now();
+      if (!thermal_read_ || now - thermal_at_ >= std::chrono::milliseconds(400)) {
+        last_hot_ = last_mem_ = -1;
+        thermal_.read(s.temp_c, last_hot_, last_mem_);
+        thermal_at_ = now;
+        thermal_read_ = true;
+      }
+      s.hotspot_c = last_hot_;
+      s.mem_junction_c = last_mem_;
+    }
     return s;
   }
 
@@ -372,6 +391,10 @@ class NvmlTelemetry : public Telemetry {
   std::string status_;
   NvmlApi api_;
   nvmlDevice_t dev_ = nullptr;
+  NvapiThermal thermal_;
+  bool thermal_read_ = false;
+  std::chrono::steady_clock::time_point thermal_at_;
+  int last_hot_ = -1, last_mem_ = -1;
 };
 
 }  // namespace

@@ -9,8 +9,12 @@
 
 #include "backend.h"
 #include "checks.h"
+#include "compare.h"
+#include "gpu_db.h"
+#include "json.h"
 #include "eventlog.h"
 #include "kernels_common.h"
+#include "nvapi_thermal.h"
 #include "options.h"
 #include "report.h"
 #include "sim_state.h"
@@ -326,7 +330,66 @@ static void test_thresholds() {
   for (const auto& f : lap_c.facts) best_of |= f.label == "Transfer size" && f.value == "256 MB x 12, best of 3 runs";
   EXPECT(best_of);
   EXPECT(lap_c.status == Status::Pass);
-  EXPECT(lap_c.summary.find("normal for a laptop") != std::string::npos);
+  // Every run is listed; a wide spread gets a note, a tight one does not.
+  PcieResult spread = lap_r;
+  spread.trials = 5;
+  spread.warmup_s = 1.04;
+  spread.h2d_runs = {9.5, 12.0, 13.1, 13.3, 16.4};
+  spread.d2h_runs = {13.6, 13.9, 14.0, 13.8, 13.9};
+  CheckResult sc = eval_pcie(spread, lap, g5x8);
+  std::string runs, size;
+  for (const auto& f : sc.facts) {
+    if (f.label == "Runs, host to GPU") runs = f.value;
+    if (f.label == "Transfer size") size = f.value;
+  }
+  EXPECT_EQ(runs, std::string("9.5, 12.0, 13.1, 13.3, 16.4 GB/s"));
+  EXPECT_EQ(size, std::string("256 MB x 12, best of 5 runs after 1.0 s of warm-up"));
+  bool varied = false;
+  for (const auto& n : sc.notes) varied |= n.find("from 9.5 to 16.4 GB/s") != std::string::npos;
+  EXPECT(varied);
+  PcieResult tight = spread;
+  tight.h2d_runs = {16.0, 16.2, 16.4, 16.3, 16.1};
+  bool tight_note = false;
+  for (const auto& n : eval_pcie(tight, lap, g5x8).notes) tight_note |= n.find("varied between runs") != std::string::npos;
+  EXPECT(!tight_note);
+  EXPECT(lap_c.summary.find("(x8 is normal for a laptop)") != std::string::npos);
+  // The real Hybrid-mode run: Gen5 x8 but 9.5 GB/s. A warning, without "normal" in
+  // its summary, that names the GPU mode; "not driving the screen" only when known.
+  PcieResult hybrid = lap_r;
+  hybrid.h2d_gbps = 9.5;
+  hybrid.d2h_gbps = 8.4;
+  lap.pcie_max_width = 16;
+  CheckResult hc = eval_pcie(hybrid, lap, g5x8);
+  EXPECT(hc.status == Status::Warn);
+  EXPECT(hc.summary.find("normal") == std::string::npos);
+  auto note_has = [](const CheckResult& c, const char* text) {
+    for (const auto& n : c.notes)
+      if (n.find(text) != std::string::npos) return true;
+    return false;
+  };
+  EXPECT(note_has(hc, "Hybrid"));
+  EXPECT(note_has(hc, "x8 is by design"));
+  EXPECT(!note_has(hc, "chip supports"));
+  EXPECT(!note_has(hc, "Thunderbolt"));
+  EXPECT(!note_has(hc, "not driving the screen"));
+  DeviceInfo lap_hybrid = lap;
+  lap_hybrid.display_active = 0;
+  EXPECT(note_has(eval_pcie(hybrid, lap_hybrid, g5x8), "not driving the screen"));
+  PcieResult dgpu = hybrid;  // the same laptop in dGPU mode
+  dgpu.h2d_gbps = 25.3;
+  dgpu.d2h_gbps = 24.7;
+  CheckResult dc = eval_pcie(dgpu, lap, g5x8);
+  EXPECT(dc.status == Status::Pass);
+  EXPECT(dc.summary.find("(x8 is normal for a laptop)") != std::string::npos);
+  EXPECT(!note_has(dc, "Hybrid"));
+  // Laptop PCIe varies a lot between runs, so its compare tolerance is wider.
+  for (const auto& m : dc.metrics)
+    if (m.key == "h2d_gbps") EXPECT(m.tolerance == 0.30);
+  for (const auto& m : eval_pcie(p, d, full_link).metrics)
+    if (m.key == "h2d_gbps") EXPECT(m.tolerance == 0.10);
+  DeviceInfo desk_slow = d;  // desktops keep the platform wording, no GPU-mode advice
+  CheckResult dsc = eval_pcie(hybrid, desk_slow, full_link);
+  EXPECT(!note_has(dsc, "Hybrid"));
   bool slot_label = false, chip_label = false;  // a laptop has no slot: the x16 is the chip's maximum
   for (const auto& f : lap_c.facts) {
     if (f.label.find("slot") != std::string::npos) slot_label = true;
@@ -704,6 +767,528 @@ static void test_options() {
   EXPECT(!parse({"--device"}, bad4, err));
   Options bad5;
   EXPECT(!parse({"--frobnicate"}, bad5, err));
+  Options cmp;
+  EXPECT(parse({"--compare", "old.json"}, cmp, err));
+  EXPECT_EQ(cmp.compare_path, std::string("old.json"));
+  Options bad6;
+  EXPECT(!parse({"--compare"}, bad6, err));
+}
+
+static void test_gpu_identity() {
+  EXPECT_EQ(normalize_gpu_name("NVIDIA GeForce RTX 3060 Laptop GPU"), std::string("rtx 3060"));
+  EXPECT_EQ(normalize_gpu_name("NVIDIA GeForce RTX 2080 with Max-Q Design"), std::string("rtx 2080"));
+  EXPECT_EQ(normalize_gpu_name("NVIDIA GeForce GTX 1060 6GB"), std::string("gtx 1060"));
+  EXPECT_EQ(normalize_gpu_name("NVIDIA GeForce RTX 4070 Ti SUPER"), std::string("rtx 4070 ti super"));
+  EXPECT(find_gpu_model("NVIDIA GeForce RTX 3050 A Laptop GPU", true) == nullptr);  // an Ada chip, not a 3050
+  EXPECT(find_gpu_model("NVIDIA RTX A4000", false) == nullptr);
+  const GpuModel* lap = find_gpu_model("NVIDIA GeForce RTX 3060 Laptop GPU", true);
+  EXPECT(lap && lap->laptop && lap->variants[0].sms == 30);
+  const GpuModel* desk = find_gpu_model("NVIDIA GeForce RTX 3060", false);
+  EXPECT(desk && !desk->laptop && desk->variants[0].sms == 28);
+  // Every entry is self-consistent.
+  for (const auto& m : gpu_models()) {
+    EXPECT(!m.variants.empty());
+    EXPECT_EQ(normalize_gpu_name(m.key), std::string(m.key));
+    for (const auto& v : m.variants) EXPECT(v.sms > 0 && v.bus_bits >= 64 && v.vram_gb >= 2);
+  }
+  // Every genuine configuration in the table passes as itself; keys are unique per form factor.
+  for (size_t i = 0; i < gpu_models().size(); ++i) {
+    const GpuModel& m = gpu_models()[i];
+    for (size_t j = 0; j < i; ++j)
+      EXPECT(!(std::string(gpu_models()[j].key) == m.key && gpu_models()[j].laptop == m.laptop));
+    for (const auto& v : m.variants) {
+      DeviceInfo g;
+      g.name = std::string("NVIDIA ") + m.display;
+      g.laptop = is_laptop_gpu(g.name);
+      g.cc_major = m.cc_major;
+      g.cc_minor = m.cc_minor;
+      g.sm_count = v.sms;
+      g.bus_width_bits = v.bus_bits;
+      g.total_mem = (uint64_t)((v.vram_gb - 0.05) * (double)(1ull << 30));  // CUDA reports a bit less
+      if (v.ref_gbps > 0) g.max_mem_mhz = (int)(v.ref_gbps * 1e3 / (v.bus_bits / 8.0) / 2.0 + 1);
+      CheckResult r = eval_identity(g);
+      if (r.status != Status::Pass) std::printf("  identity: %s %d SMs -> %s\n", m.display, v.sms, r.summary.c_str());
+      EXPECT(r.status == Status::Pass);
+      EXPECT_EQ(g.laptop, m.laptop);
+    }
+  }
+  EXPECT(vram_matches_nominal(8518369280ull, 8));   // the real RTX 5050 Laptop GPU
+  EXPECT(!vram_matches_nominal(8518369280ull, 12));
+  EXPECT(!vram_matches_nominal(4ull << 30, 8));
+
+  // The real RTX 5050 Laptop GPU from docs/real/ is genuine.
+  DeviceInfo r5050;
+  r5050.name = "NVIDIA GeForce RTX 5050 Laptop GPU";
+  r5050.laptop = true;
+  r5050.cc_major = 12;
+  r5050.sm_count = 20;
+  r5050.bus_width_bits = 128;
+  r5050.total_mem = 8518369280ull;
+  r5050.max_mem_mhz = 6000;  // laptops are never judged on memory clock
+  EXPECT(eval_identity(r5050).status == Status::Pass);
+
+  DeviceInfo d = sample_device();  // RTX 3090 hardware
+  d.name = "NVIDIA GeForce RTX 3090";
+  CheckResult ok = eval_identity(d);
+  EXPECT(ok.status == Status::Pass);
+  EXPECT(ok.summary.find("genuine GeForce RTX 3090") != std::string::npos);
+  DeviceInfo slow = d;
+  slow.max_mem_mhz = 6000;  // 576 GB/s rated vs 936 reference
+  EXPECT(eval_identity(slow).status == Status::Warn);
+  DeviceInfo gen = d;
+  gen.cc_major = 7;
+  gen.cc_minor = 5;
+  CheckResult g = eval_identity(gen);
+  EXPECT(g.status == Status::Fail);
+  EXPECT(g.summary.find("sm_75") != std::string::npos);
+  DeviceInfo fewer = d;
+  fewer.sm_count = 40;
+  EXPECT(eval_identity(fewer).status == Status::Fail);
+  DeviceInfo near = d;
+  near.sm_count = 80;
+  CheckResult n = eval_identity(near);
+  EXPECT(n.status == Status::Warn);
+  EXPECT(n.summary.find("80 SMs instead of 82") != std::string::npos);
+  DeviceInfo mem = d;
+  mem.total_mem = 12ull << 30;
+  EXPECT(eval_identity(mem).status == Status::Warn);
+  DeviceInfo unknown = d;
+  unknown.name = "Test GPU";
+  EXPECT(eval_identity(unknown).status == Status::Info);
+  // Variants: the 12 GB RTX 2060 has 34 SMs, the 6 GB one 30.
+  DeviceInfo r2060;
+  r2060.name = "NVIDIA GeForce RTX 2060 12GB";
+  r2060.cc_major = 7;
+  r2060.cc_minor = 5;
+  r2060.sm_count = 34;
+  r2060.bus_width_bits = 192;
+  r2060.total_mem = 12ull << 30;
+  EXPECT(eval_identity(r2060).status == Status::Pass);
+  r2060.total_mem = 6ull << 30;
+  EXPECT(eval_identity(r2060).status == Status::Warn);
+}
+
+static void test_json_reader() {
+  JsonValue v;
+  std::string err;
+  EXPECT(json_parse("\xEF\xBB\xBF {\"a\": [1, -2.5e1, true, null, \"x\\u00e9\\ud83d\\ude00\\n\"], \"b\": {}}", v, err));
+  EXPECT(v.is_object());
+  const JsonValue* a = v.get("a");
+  EXPECT(a && a->is_array() && a->arr.size() == 5);
+  if (a && a->arr.size() == 5) {
+    EXPECT(a->arr[1].n == -25.0);
+    EXPECT(a->arr[2].b);
+    EXPECT_EQ(a->arr[4].s, std::string("x\xC3\xA9\xF0\x9F\x98\x80\n"));
+  }
+  EXPECT(v.get("b") && v.get("b")->is_object());
+  EXPECT(v.get("zz") == nullptr);
+  EXPECT_EQ(v.get_num("zz", 7.0), 7.0);
+  EXPECT(!json_parse("{\"a\":1} x", v, err));
+  EXPECT(!json_parse("{\"a\":}", v, err));
+  EXPECT(!json_parse("[1,]", v, err));
+  EXPECT(!json_parse("\"open", v, err));
+  EXPECT(!json_parse("01x", v, err));
+  EXPECT(!json_parse(std::string(100, '[') + std::string(100, ']'), v, err));  // too deep
+  EXPECT(json_parse(std::string(30, '[') + std::string(30, ']'), v, err));
+  // Round trip through the report writer's escaping.
+  EXPECT(json_parse("\"" + json_escape("a\"b\\<\x01>") + "\"", v, err));
+  EXPECT_EQ(v.s, std::string("a\"b\\<\x01>"));
+}
+
+static Report sample_report() {
+  Report rep;
+  rep.dev = sample_device();
+  rep.dev.name = "NVIDIA GeForce RTX 3090";
+  rep.dev.uuid = "GPU-1";
+  rep.mode = "quick";
+  rep.started_at = "2026-12-01 10:00:00";
+  BandwidthResult b;
+  b.copy_gbps = 800;
+  rep.checks.push_back(eval_mem_bandwidth(b, rep.dev, 9751));
+  SoakStats st;
+  st.temp_start = 40;
+  st.temp_max = 70;
+  st.temp_end = 70;
+  st.reason_samples = 10;
+  st.loaded_samples = 10;
+  st.power_avg = 300;
+  st.power_max = 320;
+  st.sm_first = st.sm_last = 1900;
+  st.fan_max = 60;
+  SoakRun run;
+  run.requested_s = 60;
+  run.ran_s = 60;
+  rep.checks.push_back(eval_soak(st, run, rep.dev, true));
+  return rep;
+}
+
+static bool has_metric(const CheckResult& r, const char* key) {
+  for (const auto& m : r.metrics)
+    if (m.key == key) return true;
+  return false;
+}
+
+static std::string fact_value(const CheckResult& r, const char* label) {
+  for (const auto& f : r.facts)
+    if (f.label == label) return f.value;
+  return "";
+}
+
+static void test_hotspot() {
+  // Sensor layout by generation.
+  ThermalLayout bw = thermal_layout_for(12, 0);
+  EXPECT_EQ(bw.hotspot_index, -1);
+  EXPECT_EQ(bw.mem_index, 2);
+  EXPECT(bw.note.find("RTX 50") != std::string::npos);
+  EXPECT_EQ(thermal_layout_for(8, 9).hotspot_index, 1);
+  EXPECT_EQ(thermal_layout_for(8, 9).mem_index, 7);
+  EXPECT_EQ(thermal_layout_for(8, 6).mem_index, 9);
+  EXPECT_EQ(thermal_layout_for(7, 5).hotspot_index, 1);
+  EXPECT_EQ(thermal_layout_for(6, 1).hotspot_index, -1);
+  EXPECT(!thermal_layout_for(6, 1).note.empty());
+  EXPECT(thermal_layout_for(8, 6).note.empty());
+
+  // Range checks: a hot spot sits at or above the edge sensor.
+  EXPECT(plausible_hotspot(90, 75));
+  EXPECT(plausible_hotspot(73, 75));   // sensors can disagree by a degree or two
+  EXPECT(!plausible_hotspot(60, 75));  // well below the edge: wrong sensor
+  EXPECT(!plausible_hotspot(130, -1));
+  EXPECT(!plausible_hotspot(0, 40));    // what a missing sensor reads
+  EXPECT(!plausible_hotspot(100, 40));  // 60 C above the edge: wrong sensor
+  EXPECT(plausible_hotspot(80, -1));
+  EXPECT(!plausible_mem_junction(0));
+  EXPECT(plausible_mem_junction(88));
+
+  DeviceInfo d = sample_device();
+  d.hotspot_sensor = true;
+  SoakRun run;
+  run.requested_s = 60;
+  run.ran_s = 60;
+  run.max_temp_limit = 91;
+  auto with_gap = [](int gap) {
+    std::vector<TelemetrySample> v = synth_soak(false, false);
+    for (auto& s : v) s.hotspot_c = s.temp_c + gap;
+    return v;
+  };
+
+  // Healthy: 14 C above the edge.
+  SoakStats ok = summarize_soak(with_gap(14));
+  EXPECT_EQ(ok.hotspot_max, 93);
+  EXPECT(std::fabs(ok.hotspot_gap - 14) < 0.01);
+  EXPECT_EQ(ok.mem_junction_max, -1);
+  CheckResult okr = eval_soak(ok, run, d, true);
+  EXPECT(okr.status == Status::Pass);
+  EXPECT(okr.summary.find("hot spot 93 C") != std::string::npos);
+  EXPECT(fact_value(okr, "Hot spot").find("14 C above") != std::string::npos);
+  EXPECT(has_metric(okr, "hotspot_max_c") && has_metric(okr, "hotspot_gap_c"));
+  EXPECT(!has_metric(okr, "mem_junction_max_c"));
+  EXPECT(okr.tile_sub.find("hot spot") != std::string::npos);
+
+  // One wild reading does not decide the gap (median of the second half).
+  std::vector<TelemetrySample> spiky = with_gap(14);
+  spiky[100].hotspot_c = spiky[100].temp_c + 45;
+  EXPECT(std::fabs(summarize_soak(spiky).hotspot_gap - 14) < 0.01);
+  // The warm-up does not count: a big gap only in the first half is ignored.
+  std::vector<TelemetrySample> warmup = with_gap(14);
+  for (int i = 0; i < 50; ++i) warmup[i].hotspot_c = warmup[i].temp_c + 30;
+  EXPECT(std::fabs(summarize_soak(warmup).hotspot_gap - 14) < 0.01);
+
+  // A hot spot a degree or two below the edge sensor (they can disagree) is a gap of 0, not "no data".
+  SoakStats below = summarize_soak(with_gap(-2));
+  EXPECT(below.hotspot_gap == 0);
+  CheckResult br = eval_soak(below, run, d, true);
+  EXPECT(has_metric(br, "hotspot_gap_c"));
+  EXPECT(fact_value(br, "Hot spot").find("0 C above") != std::string::npos);
+
+  // Poor cooler contact: 32 C above the edge.
+  CheckResult bad = eval_soak(summarize_soak(with_gap(32)), run, d, true);
+  EXPECT(bad.status == Status::Warn);
+  EXPECT(bad.summary.find("32 C above") != std::string::npos);
+  EXPECT(bad.notes.size() > 0 && bad.notes[0].find("repaste") != std::string::npos);
+  {
+    CheckResult at = eval_soak(summarize_soak(with_gap(25)), run, d, true);  // the limit is "over 25"
+    bool repaste = at.summary.find("repaste") != std::string::npos;
+    for (const auto& n : at.notes) repaste = repaste || n.find("repaste") != std::string::npos;
+    EXPECT(!repaste);
+  }
+
+  // Hot spot over 100 C, even with a normal gap.
+  CheckResult hot = eval_soak(summarize_soak(with_gap(22)), run, d, true);
+  EXPECT(hot.status == Status::Warn);
+  EXPECT(hot.summary.find("hot spot reached 101 C") != std::string::npos);
+
+  // Memory junction.
+  std::vector<TelemetrySample> mem = with_gap(14);
+  for (auto& s : mem) s.mem_junction_c = s.temp_c + 15;
+  SoakStats ms = summarize_soak(mem);
+  EXPECT_EQ(ms.mem_junction_max, 94);
+  CheckResult mr = eval_soak(ms, run, d, true);
+  EXPECT(mr.status == Status::Pass);
+  EXPECT_EQ(fact_value(mr, "Memory junction"), std::string("94 C max"));
+  EXPECT(has_metric(mr, "mem_junction_max_c"));
+  for (auto& s : mem) s.mem_junction_c = s.temp_c + 25;
+  CheckResult mh = eval_soak(summarize_soak(mem), run, d, true);
+  EXPECT(mh.status == Status::Warn);
+  EXPECT(mh.summary.find("memory reached 104 C") != std::string::npos);
+
+  // Behind another warning, the explanation still follows the gap warning.
+  {
+    SoakRun early = run;
+    early.aborted_temp = early.aborted_hotspot = true;
+    CheckResult er = eval_soak(summarize_soak(with_gap(32)), early, d, true);
+    EXPECT(er.summary.find("Stopped early") == 0);
+    EXPECT(er.notes.size() >= 2 && er.notes[0].find("32 C above") != std::string::npos &&
+           er.notes[1].find("repaste") != std::string::npos);
+  }
+
+  // Safety stop on the hot spot.
+  SoakRun stopped = run;
+  stopped.aborted_temp = stopped.aborted_hotspot = true;
+  SoakStats st110 = summarize_soak(with_gap(14));
+  st110.hotspot_max = kHotspotStopC;
+  CheckResult sr = eval_soak(st110, stopped, d, true);
+  EXPECT(sr.status == Status::Warn);
+  EXPECT(sr.summary.find("hot spot reached 110 C (safety limit 110 C)") != std::string::npos);
+
+  // No sensor: say so, and do not change the verdict.
+  DeviceInfo none = sample_device();
+  none.hotspot_sensor = false;
+  none.thermal_note = "NVIDIA hides the hot-spot sensor on RTX 50 (Blackwell) GPUs.";
+  CheckResult nr = eval_soak(summarize_soak(synth_soak(false, false)), run, none, true);
+  EXPECT(nr.status == Status::Pass);
+  EXPECT(fact_value(nr, "Hot spot").find("not reported") != std::string::npos);
+  EXPECT(!has_metric(nr, "hotspot_max_c"));
+  none.nvml = true;
+  CheckResult inv = eval_inventory(none, "NVML 12");
+  EXPECT_EQ(fact_value(inv, "Hot-spot sensor"), std::string("not reported"));
+  bool noted = false;
+  for (const auto& n : inv.notes) noted = noted || n.find("RTX 50") != std::string::npos;
+  EXPECT(noted);
+  d.nvml = true;
+  EXPECT_EQ(fact_value(eval_inventory(d, "NVML 12"), "Hot-spot sensor"), std::string("read through NVAPI"));
+
+  // Reports carry the samples and the series, and --compare sees a worse gap.
+  Report a = sample_report();
+  a.soak = with_gap(14);
+  std::string json = render_json(a);
+  EXPECT(json.find("\"hotspot_c\":") != std::string::npos);
+  std::string html = render_html(a);
+  EXPECT(html.find("\"hotspot\":[") != std::string::npos);
+  EXPECT(html.find("<th>Hot spot</th>") != std::string::npos);
+  EXPECT(html.find("\"memj\":[") == std::string::npos);  // no memory sensor: no series
+  for (auto& c : a.checks)
+    if (c.id == "soak") c = eval_soak(summarize_soak(with_gap(14)), run, d, true);
+  Report b = a;
+  for (auto& c : b.checks)
+    if (c.id == "soak") c = eval_soak(summarize_soak(with_gap(32)), run, d, true);
+  PreviousRun prev;
+  std::string err;
+  EXPECT(parse_previous_run(render_json(a), prev, err));
+  Comparison cmp = compare_runs(prev, b);
+  bool gap_worse = false;
+  for (const auto& m : cmp.deltas)
+    if (m.key == "hotspot_gap_c") gap_worse = m.changed && m.verdict < 0;
+  EXPECT(gap_worse);
+}
+
+// The real 27 Nov report against a run like 4 Dec's: the heat test started 14 C warmer.
+static void test_compare_power_limit() {
+  PreviousRun old;
+  std::string err;
+  EXPECT(load_previous_run(GPUCHECK_SOURCE_DIR "/docs/real/rtx5050-laptop_quick-checkup.json", old, err));
+  auto run_with = [&](double limit, bool laptop) {
+    Report r;
+    r.dev.name = "NVIDIA GeForce RTX 5050 Laptop GPU";
+    r.dev.laptop = laptop;
+    r.dev.power_limit_w = limit;
+    r.dev.power_default_w = 35;
+    r.mode = "quick";
+    r.checks.push_back(eval_power_limit(r.dev));
+    return compare_runs(old, r);
+  };
+  auto note_with = [](const Comparison& c, const char* text) {
+    for (const auto& n : c.notes)
+      if (n.find(text) != std::string::npos) return true;
+    return false;
+  };
+  Comparison hybrid = run_with(55, true);  // the real Hybrid-mode run: 100 W -> 55 W
+  const MetricDelta* pl = nullptr;
+  for (const auto& md : hybrid.deltas)
+    if (md.key == "power_limit_w") pl = &md;
+  EXPECT(pl != nullptr);
+  if (pl) {
+    EXPECT(pl->before == 100 && pl->after == 55);
+    EXPECT(pl->changed && pl->verdict == 0);  // neither better nor worse
+  }
+  EXPECT(hybrid.worse == 0);
+  EXPECT(note_with(hybrid, "was 100 W in the earlier run and 55 W now"));
+  EXPECT(note_with(hybrid, "Hybrid"));
+  EXPECT(!note_with(run_with(100, true), "power limit"));
+  EXPECT(!note_with(run_with(115, true), "power limit"));  // raised: nothing to explain
+  EXPECT(note_with(run_with(55, false), "Afterburner"));
+}
+
+static void test_compare_warm_start() {
+  PreviousRun old;
+  std::string err;
+  EXPECT(load_previous_run(GPUCHECK_SOURCE_DIR "/docs/real/rtx5050-laptop_quick-checkup.json", old, err));
+  double start = -1;
+  for (const auto& c : old.checks)
+    for (const auto& m : c.metrics)
+      if (c.id == "soak" && m.first == "temp_start_c") start = m.second;
+  EXPECT(start == 63);  // read back from "63 C at start, 71 C max, 71 C at end"
+
+  auto run_with = [&](int t_start, int t_max) {
+    Report r;
+    r.dev.name = "NVIDIA GeForce RTX 5050 Laptop GPU";
+    r.mode = "quick";
+    SoakStats st;
+    st.temp_start = t_start;
+    st.temp_max = t_max;
+    st.temp_end = t_max;
+    st.reason_samples = st.loaded_samples = 10;
+    st.power_avg = 58;
+    st.power_max = 68;
+    st.sm_first = st.sm_last = 2766;
+    SoakRun run;
+    run.requested_s = 60;
+    run.ran_s = 60;
+    r.checks.push_back(eval_soak(st, run, r.dev, true));
+    return compare_runs(old, r);
+  };
+  auto verdict = [](const Comparison& c, const char* key) {
+    for (const auto& d : c.deltas)
+      if (d.key == key) return d.changed ? (d.verdict < 0 ? "worse" : d.verdict > 0 ? "better" : "changed") : "same";
+    return "missing";
+  };
+  auto noted = [](const Comparison& c) {
+    for (const auto& n : c.notes)
+      if (n.find("started at 77 C and the earlier one at 63 C") != std::string::npos) return true;
+    return false;
+  };
+  Comparison warm = run_with(77, 80);  // 4 Dec: started hot, rose 3 C
+  EXPECT_EQ(std::string(verdict(warm, "temp_max_c")), std::string("changed"));
+  EXPECT_EQ(std::string(verdict(warm, "temp_start_c")), std::string("changed"));
+  EXPECT(noted(warm));
+  EXPECT_EQ(warm.worse, 0);
+  Comparison same_start = run_with(64, 80);  // same start, 9 C hotter peak: a real change
+  EXPECT_EQ(std::string(verdict(same_start, "temp_max_c")), std::string("worse"));
+  EXPECT_EQ(same_start.worse, 1);
+  Comparison hotter = run_with(70, 90);  // started 7 C warmer but peaked 19 C higher: still worse
+  EXPECT_EQ(std::string(verdict(hotter, "temp_max_c")), std::string("worse"));
+}
+
+static void test_compare() {
+  // A 0.1.4 report from real hardware: the numbers come back from its facts.
+  PreviousRun old;
+  std::string err;
+  EXPECT(load_previous_run(GPUCHECK_SOURCE_DIR "/docs/real/rtx5050-laptop_quick-checkup.json", old, err));
+  EXPECT_EQ(old.version, std::string("0.1.4"));
+  EXPECT_EQ(old.file, std::string("rtx5050-laptop_quick-checkup.json"));
+  auto value = [&](const char* id, const char* key) {
+    for (const auto& c : old.checks)
+      if (c.id == id)
+        for (const auto& m : c.metrics)
+          if (m.first == key) return m.second;
+    return -999.0;
+  };
+  EXPECT(std::fabs(value("bandwidth", "copy_gbps") - 307) < 0.01);
+  EXPECT(std::fabs(value("fp32", "tflops") - 14.04) < 0.001);
+  EXPECT(std::fabs(value("pcie", "h2d_gbps") - 26.2) < 0.001);
+  EXPECT(std::fabs(value("soak", "temp_max_c") - 71) < 0.01);
+  EXPECT(std::fabs(value("soak", "sm_mhz_end") - 2817) < 0.01);
+  EXPECT(std::fabs(value("soak", "hot_mismatches")) < 0.01);
+  EXPECT(std::fabs(value("vram", "tested_gb") - 6.0) < 0.01);
+  EXPECT(std::fabs(value("vram", "errors")) < 0.01);
+  EXPECT(load_previous_run("/nonexistent/x.json", old, err) == false);
+  PreviousRun bad;
+  EXPECT(!parse_previous_run("{\"tool\":\"other\"}", bad, err));
+  EXPECT(!parse_previous_run("not json", bad, err));
+
+  // A 0.2.0 report compared with itself: nothing changed.
+  Report a = sample_report();
+  PreviousRun prev;
+  EXPECT(parse_previous_run(render_json(a), prev, err));
+  Comparison same = compare_runs(prev, a);
+  EXPECT(same.present && !same.deltas.empty());
+  EXPECT_EQ(same.worse, 0);
+  EXPECT_EQ(same.better, 0);
+  EXPECT(same.status_changes.empty());
+  EXPECT(same.notes.empty());
+
+  // Hotter and slower: worse. Small changes stay "about the same".
+  Report b = sample_report();
+  for (auto& c : b.checks)
+    for (auto& m : c.metrics) {
+      if (m.key == "temp_max_c") m.value = 80;      // +10 C
+      if (m.key == "copy_gbps") m.value = 700;      // -12.5%
+      if (m.key == "power_avg_w") m.value = 200;    // neither better nor worse
+      if (m.key == "fan_max_pct") m.value = 65;     // +5 points, within tolerance
+    }
+  b.checks[0].status = Status::Warn;
+  b.mode = "full";
+  b.dev.uuid = "GPU-2";
+  Comparison c = compare_runs(prev, b);
+  EXPECT_EQ(c.worse, 2);
+  EXPECT_EQ(c.better, 0);
+  EXPECT_EQ(c.status_changes.size(), (size_t)1);
+  EXPECT_EQ(c.notes.size(), (size_t)2);  // different card, different mode
+  for (const auto& d : c.deltas) {
+    if (d.key == "temp_max_c") {
+      EXPECT(d.verdict < 0);
+      EXPECT_EQ(format_metric_change(d), std::string("+10 C"));
+    }
+    if (d.key == "copy_gbps") EXPECT_EQ(format_metric_change(d), std::string("-12%"));
+    if (d.key == "power_avg_w") EXPECT(d.changed && d.verdict == 0);
+    if (d.key == "fan_max_pct") EXPECT(!d.changed);
+  }
+  b.comparison = c;
+  std::string html = render_html(b);
+  EXPECT(html.find("Compared with an earlier run") != std::string::npos);
+  EXPECT(html.find("+10 C") != std::string::npos);
+  std::string json = render_json(b);
+  EXPECT(json.find("\"comparison\":") != std::string::npos);
+  EXPECT(json.find("\"change\":\"worse\"") != std::string::npos);
+  JsonValue jv;
+  EXPECT(json_parse(json, jv, err));  // the writer's output is valid JSON
+  EXPECT(format_metric_value(14.04, "TFLOPS", 2) == "14.04 TFLOPS");
+  EXPECT(std::fabs(value("soak", "ran_s") - 60) < 0.01);  // legacy "Duration 1:00"
+
+  // Planted VRAM errors (--inject-vram-errors) are not compared as a health change.
+  Report inj = sample_report();
+  inj.fault_injection = true;
+  VramRunResult vr;
+  vr.bytes_tested = 1ull << 30;
+  vr.total_errors = 25;
+  inj.checks.push_back(eval_vram(vr, inj.dev, false, 0));
+  PreviousRun pinj;
+  EXPECT(parse_previous_run(render_json(inj), pinj, err));
+  Report clean = sample_report();
+  vr.total_errors = 0;
+  clean.checks.push_back(eval_vram(vr, clean.dev, false, 0));
+  Comparison ci = compare_runs(pinj, clean);
+  EXPECT(ci.status_changes.empty());
+  EXPECT_EQ(ci.better, 0);
+  for (const auto& d : ci.deltas) EXPECT(d.key != "errors");
+  EXPECT(!ci.notes.empty());
+
+  // A different mode only matters when there are heat-test numbers to compare.
+  Report nosoak = sample_report();
+  nosoak.mode = "quick (custom)";
+  nosoak.checks.pop_back();  // the heat test was skipped
+  Comparison cn = compare_runs(prev, nosoak);
+  for (const auto& n : cn.notes) EXPECT(n.find("Heat-test numbers") == std::string::npos);
+
+  // Heat tests of different lengths get a note.
+  Report shorter = sample_report();
+  for (auto& ch : shorter.checks)
+    for (auto& m : ch.metrics)
+      if (m.key == "ran_s") m.value = 10;
+  Comparison cl = compare_runs(prev, shorter);
+  bool noted = false;
+  for (const auto& n : cl.notes) noted |= n.find("different lengths") != std::string::npos;
+  EXPECT(noted);
+  EXPECT(format_metric_value(12, "%", 0) == "12%");
 }
 
 int main() {
@@ -725,6 +1310,12 @@ int main() {
       {"event log XML", test_event_xml},
       {"escaping and reports", test_escaping_and_reports},
       {"options", test_options},
+      {"card identity", test_gpu_identity},
+      {"JSON reader", test_json_reader},
+      {"compare runs", test_compare},
+      {"hot spot", test_hotspot},
+      {"compare: warm start", test_compare_warm_start},
+      {"compare: power limit", test_compare_power_limit},
   };
   for (const auto& t : tests) {
     int before = g_fail;

@@ -19,6 +19,7 @@ struct Options {
   std::vector<std::string> skip;
   std::string out_dir = ".";
   std::string name;  // report base name (without extension)
+  std::string compare_path;  // previous JSON report to compare with
   bool html = true;
   bool json = true;
   int inject_vram_errors = 0;

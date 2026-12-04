@@ -47,14 +47,17 @@ std::string usage_text() {
       "  --out DIR            Folder for the reports (default: current folder)\n"
       "  --name BASE          Report file name without extension\n"
       "  --no-html, --no-json Do not write that report\n"
+      "  --compare FILE       Compare with an earlier run's .json report (what got\n"
+      "                       better or worse: speeds, temperatures, errors)\n"
       "  --open               Open the HTML report when done\n"
-      "  --seed N             Seed for the random test patterns\n"
+      "  --seed N             Seed for the random test patterns (and, with --simulate,\n"
+      "                       for the simulated run-to-run variation)\n"
       "  --inject-vram-errors N\n"
       "                       Flip N bits after writing a VRAM pattern, to prove the\n"
       "                       detector works. The verdict of such a run is not a health result.\n"
       "  --simulate           Use a simulated GPU (no NVIDIA GPU needed; for development)\n"
       "  --sim-faults LIST    With --simulate: compute,tensor,thermal,pcie,power,\n"
-      "                       battery,laptop,powersave\n"
+      "                       battery,laptop,powersave,fake,hotspot\n"
       "  --no-color           Plain console output\n"
       "  --no-pause           Do not wait for Enter when started by double-click\n"
       "  --verbose            More detail in the console\n"
@@ -130,6 +133,10 @@ bool parse_options(int argc, char** argv, Options& o, std::string& err) {
       const char* v = need("a name");
       if (!v) return false;
       o.name = v;
+    } else if (a == "--compare") {
+      const char* v = need("a .json report");
+      if (!v) return false;
+      o.compare_path = v;
     } else if (a == "--no-html") o.html = false;
     else if (a == "--no-json") o.json = false;
     else if (a == "--open") o.open_report = true;

@@ -49,9 +49,13 @@ footer { margin-top: 40px; color: var(--steel); font-size: 14px; }
 <h2>Simulator</h2>
 <ul>
   <li><a href="sample-report-warnings.html">Simulated GPU with two planted faults</a>
-    <p>Shows how a PCIe link stuck at Gen3 and a cooler that cannot keep up are reported.</p></li>
+    <p>Shows how a PCIe link stuck at Gen3 and a cooler that cannot keep up are reported, and compares the run with the healthy one (<code>--compare</code>).</p></li>
+  <li><a href="sample-report-hotspot.html">Simulated cooler with poor contact</a>
+    <p>The GPU temperature looks fine, but the hot spot runs over 30 °C above it: dried thermal paste or a badly seated cooler. The temperature chart shows both lines.</p></li>
   <li><a href="sample-report-healthy.html">Simulated healthy GPU</a>
     <p>Every check passes. The numbers are synthetic.</p></li>
+  <li><a href="sample-report-fake.html">Simulated fake card</a>
+    <p>A 3060-class chip whose firmware calls it an RTX 3080 Ti. The card identity check fails.</p></li>
 </ul>
 
 <footer><a href="https://github.com/Yashvardhan0505/gpu-checkup">Source code on GitHub</a></footer>

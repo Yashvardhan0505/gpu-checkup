@@ -2,7 +2,7 @@
 
 A health checkup for NVIDIA GPUs on Windows, desktop or laptop. One command runs a little over a minute of tests: hand-written CUDA kernels, live telemetry from the driver, and the Windows driver error log. You get PASS / WARN / FAIL for each check and an HTML report you can open and share.
 
-It answers one question: **is this card healthy, and does it perform the way this model should?** That matters most when you buy a used or ex-mining card, rent a cloud GPU, or chase random crashes.
+It answers one question: **is this card healthy, and does it perform the way this model should?** That matters most when you buy a used or ex-mining card, rent a cloud GPU, or chase random crashes. It also checks that the card **is the model it claims to be**: the chip, SM count, memory bus and VRAM are compared with a table of every GeForce GTX 10 to RTX 50 model, so a cheaper GPU with a renamed VBIOS is caught. During the heat test it also watches the **hot spot**, the hottest point on the chip, which shows dried thermal paste or a badly seated cooler long before the normal temperature does. Run it again later with `--compare` to see what changed since the last checkup.
 
 ## A real run: RTX 5050 Laptop GPU
 
@@ -34,51 +34,148 @@ Full reports: [quick checkup](https://yashvardhan0505.github.io/gpu-checkup/real
 A healthy GPU cannot show what a failing one looks like, so the built-in simulator can plant faults. This is its real output with `--sim-faults thermal,pcie`; the numbers are synthetic:
 
 ```
-gpu-checkup 0.1.4  quick (custom) checkup  [SIMULATED GPU]
-GPU 0: Simulated GPU (RTX 3060-class) | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.80 (simulated)
+gpu-checkup 0.2.0  quick (custom) checkup  [SIMULATED GPU]
+GPU 0: Simulated GeForce RTX 3060 | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.80 (simulated)
 
-  INFO   GPU details                   Simulated GPU (RTX 3060-class), 12.0 GB, driver 581.80 (simulated)
+  INFO   GPU details                   Simulated GeForce RTX 3060, 12.0 GB, driver 581.80 (simulated)
+         - This GPU drives a display, so Windows keeps part of its VRAM and the VRAM test cannot cover all of it.
+  PASS   Card identity                 Hardware matches a genuine GeForce RTX 3060 (28 SMs, 192-bit, 12 GB)
   PASS   Power limit                   At default (170 W)
   SKIP   Memory error counters         Not reported by this GPU (normal for GeForce cards)
-  SKIP   Driver error history          Not scanned in simulation mode
-  WARN   PCIe link & transfer speed    Host->GPU 6.4 GB/s, GPU->host 6.6 GB/s at Gen3 x8
+         - The VRAM pattern test below is the memory check that applies to this card.
+  WARN   PCIe link & transfer speed    Host->GPU 6.3 GB/s, GPU->host 6.4 GB/s at Gen3 x8
          - Under load the link ran at Gen3 x8, but this GPU and slot can do Gen4 x16. Common causes: a riser cable, a card that is not fully seated, dirty contacts, or the PCIe setting in the BIOS.
   PASS   Memory bandwidth              322 GB/s of 360 GB/s spec (89%)
-  PASS   FP32 compute throughput       12.73 TFLOPS, 93% of peak at 1906 MHz
+  PASS   FP32 compute throughput       12.92 TFLOPS, 95% of peak at 1898 MHz
   PASS   Tensor-core correctness       All 7168 results exact across 28 SMs
   PASS   FP32 correctness (every SM)   All 28672 results exact across 28 SMs
   PASS   VRAM integrity                No errors in 128 MB (13 patterns)
-  WARN   Heat test                     The GPU throttled for heat 27% of the time.
-         - The fans were at full speed, so the cooler is not keeping up: dust, dried thermal paste or pads, or poor case airflow are the usual causes.
-         - The card sat at its power limit 37% of the time. That is normal under full load.
-         - The temperature was still climbing at the end (+2.5 C in the last stretch). Run --full for a 10-minute test that reaches a steady temperature.
+  WARN   Heat test                     The GPU throttled for heat 11% of the time.
+         - The hot spot reached 101 C. NVIDIA GPUs start slowing themselves down a little above 100 C.
+         - The card sat at its power limit 39% of the time. That is normal under full load.
+         - The temperature was still climbing at the end (+2.7 C in the last stretch). Run --full for a 10-minute test that reaches a steady temperature.
          - This test uses an FP32 FMA load plus memory sweeps. Power-virus tests (FurMark, OCCT) can run hotter.
   PASS   VRAM integrity (hot)          No errors in 128 MB (4 patterns)
+  SKIP   Driver error history          Not scanned in simulation mode
   PASS   Errors during the checkup     No new driver errors or error counters during the checkup
 
 Verdict: WARN  Needs a look. Usable, with 2 warnings to review (simulated GPU).
-Finished in 86 s.
+Finished in 73 s.
 ```
 ![Report from the simulator with two planted faults](docs/report-screenshot.png)
 
-Simulator reports: [with warnings](https://yashvardhan0505.github.io/gpu-checkup/sample-report-warnings.html) and [healthy](https://yashvardhan0505.github.io/gpu-checkup/sample-report-healthy.html). All reports are also in [`docs/`](docs/); GitHub shows HTML files as source, so open the links above or download a file and open it in a browser.
+Simulator reports: [with warnings](https://yashvardhan0505.github.io/gpu-checkup/sample-report-warnings.html) (compared with the healthy run), [healthy](https://yashvardhan0505.github.io/gpu-checkup/sample-report-healthy.html) [a fake card](https://yashvardhan0505.github.io/gpu-checkup/sample-report-fake.html) and [a cooler with poor contact](https://yashvardhan0505.github.io/gpu-checkup/sample-report-hotspot.html) (hot spot). All reports are also in [`docs/`](docs/); GitHub shows HTML files as source, so open the links above or download a file and open it in a browser.
+
+## Is it a fake?
+
+Fake GPUs sold online are usually an old, cheap chip whose firmware (VBIOS) was edited to show the name of a better card. Windows, GPU-Z's name field and the driver all repeat that name. The chip itself cannot lie about its architecture or how many SMs it has, so the **Card identity** check compares what CUDA reports from the hardware with the model the name claims:
+
+| Finding | Result |
+|---|---|
+| The architecture differs from the model's (for example sm_61 on a card named RTX 3060) | **FAIL**: not the card it claims to be |
+| Far fewer SMs than any version of that model (less than 80%) | **FAIL** |
+| SMs, memory bus or VRAM size match no known version of the model | **WARN**: could be a regional or OEM version missing from the table, or modified firmware |
+| A desktop card whose memory is rated below 85% of the reference card | **WARN**: slower memory type or downclocked VBIOS |
+| Model not in the table (workstation, datacenter, very old cards) | INFO, with the hardware listed for you to compare |
+
+Fakes that also claim more VRAM than they have are caught by the VRAM test: the missing memory aliases onto real memory, and the address-in-address pattern reports it. The table is in [`src/gpu_db.cpp`](src/gpu_db.cpp) and covers models with more than one configuration (RTX 2060 6/12 GB, RTX 3050 8 GB/6 GB/OEM, RTX 3060 12/8 GB, GTX 1060 3/5/6 GB and others). Corrections and additions are welcome.
+
+The simulator shows what a fake looks like with `--sim-faults fake`: a 3060-class chip that calls itself an RTX 3080 Ti.
+
+```
+gpu-checkup 0.2.0  quick (custom) checkup  [SIMULATED GPU]
+GPU 0: Simulated GeForce RTX 3080 Ti | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.80 (simulated)
+
+  FAIL   Card identity                 Hardware does not match a GeForce RTX 3080 Ti: 28 SMs instead of 80, a 192-bit memory bus instead of 384-bit
+         - This chip has far fewer SMs than any GeForce RTX 3080 Ti NVIDIA made (80 or more). The name comes from the card's firmware (VBIOS), which can be edited, so this is most likely a cheaper GPU sold as a GeForce RTX 3080 Ti.
+         - Fake cards often also claim more memory than they have. The VRAM test's address-in-address pattern catches that: the missing memory shows up as address errors.
+  ...
+Verdict: FAIL  Problems found. 1 check failed (simulated GPU).
+```
+
+## Compare runs over time
+
+Every JSON report keeps its measurements, so a later run can be compared with it:
+
+```bat
+build\gpu-checkup.exe --compare gpu-checkup_NVIDIA-GeForce-RTX-3060_20261127-033645.json
+```
+
+The console lists what changed beyond normal run-to-run variation (all measurements with `--verbose`), and the HTML report gets a before/after table. This is the warnings sample above compared with the healthy one, with `--verbose` so the unchanged measurements are listed too. Like a real card, the simulator never measures exactly the same twice: those drift by a percent or so, and only the planted faults count as worse:
+
+```
+Compared with sample-report-healthy.json (2026-12-04 02:34:38, quick (custom), gpu-checkup 0.2.0):
+  GPU power limit                             170 W -> 170 W          0%         same
+  PCIe host to GPU                        24.2 GB/s -> 6.3 GB/s       -74%       worse
+  PCIe GPU to host                        25.8 GB/s -> 6.4 GB/s       -75%       worse
+  Memory bandwidth                         324 GB/s -> 322 GB/s       -1%        same
+  FP32 throughput                      13.06 TFLOPS -> 12.92 TFLOPS   -1%        same
+  SM clock (FP32 test)                     1917 MHz -> 1892 MHz       -1%        same
+  Tensor-core wrong results                       0 -> 0              0          same
+  FP32 wrong results                              0 -> 0              0          same
+  VRAM errors                                     0 -> 0              0          same
+  Heat test length                             61 s -> 61 s           0%         same
+  Heat test peak temperature                   70 C -> 85 C           +15 C      worse
+  Heat test SM clock (last third)          1897 MHz -> 1830 MHz       -4%        same
+  Heat test average power                     166 W -> 167 W          0%         same
+  Heat test peak fan speed                      68% -> 91%            +23 points worse
+  Heat test time thermally throttled             0% -> 10%            +10 points worse
+  Wrong results while hot                         0 -> 0              0          same
+  VRAM errors (hot)                               0 -> 0              0          same
+  PCIe link & transfer speed: PASS -> WARN
+  Heat test: PASS -> WARN
+Since then: 5 worse, 0 better, 12 about the same.
+```
+
+A change counts when it is larger than the measurement normally varies: 5% for bandwidth, FP32 and clocks, 10% for PCIe (30% on laptops, whose transfer speed swings between runs) and power, 3 °C for temperature, 10 points for fan speed, 5 points for time throttled, and any change in an error count. Use it before and after a repaste or new thermal pads, after a driver update, or every few months to see whether a card is wearing out. Reports from 0.1.x work too: their numbers are read back from the report text. The report notes when the two runs were on different GPUs or used different modes (a quick heat test peaks cooler than a full one). When the GPU's power limit is lower than last time, it says so: on a laptop that means a lower power mode (Hybrid / Optimus GPU mode, or a quiet or battery profile), which slows transfers and heavy work too, so drops are not read as a failing GPU. It also notes when one heat test started from a much warmer GPU than the other (a warm room, other programs, or a laptop's power mode heating the shared cooler); a peak that moved no further than the starting temperature is then shown as changed, not worse. For the cleanest comparison, let the GPU idle for a few minutes before each run.
+
+## Hot spot: the hottest point on the chip
+
+The temperature most tools show comes from one sensor at the edge of the GPU chip. The **hot spot** is the hottest of the many sensors spread across the chip. On a healthy card under load it runs 10 to 20 °C above the edge temperature. When the thermal paste has dried or pumped out, or the cooler sits unevenly, part of the chip loses contact: the edge temperature can still look fine while the hot spot runs 30 °C or more above it. It is a common reason an older card gets loud, hot and slow, and a repaste fixes it.
+
+The heat test reads the hot spot every half second alongside the GPU temperature, and on cards with GDDR6X or GDDR7 memory it also reads the **memory junction** temperature. The heat-test check warns when:
+
+- the hot spot runs **more than 25 °C above** the GPU temperature (the median over the second half of the test, so the warm-up and single odd readings do not count): the cooler is not in good contact with the chip;
+- the hot spot reaches **100 °C**;
+- the memory reaches **100 °C** (GDDR6X and GDDR7 slow themselves down at about 105 to 110 °C; worn thermal pads are the usual cause).
+
+The test also stops early if the hot spot reaches 110 °C. The report's temperature chart shows the hot spot (and memory) next to the GPU temperature, and `--compare` tracks the peak hot spot and the gap between runs, so a repaste shows up as an improvement.
+
+Simulated with `--sim-faults hotspot` (a cooler with poor contact; [full report](https://yashvardhan0505.github.io/gpu-checkup/sample-report-hotspot.html)):
+
+```
+  WARN   Heat test                     The hot spot ran 34 C above the GPU temperature (up to 25 C is normal).
+         - A big gap between the hot spot and the GPU temperature means the cooler is not drawing heat evenly from the chip. Dried or pumped-out thermal paste, or a cooler that sits unevenly, are the usual causes; a repaste usually fixes it.
+         - The hot spot reached 105 C. NVIDIA GPUs start slowing themselves down a little above 100 C.
+```
+
+**Where it can be read.** NVML, NVIDIA's documented monitoring library, reports only the edge temperature. The hot spot and memory junction are read through an undocumented call in NVAPI, the NVIDIA driver's Windows interface (the same call HWiNFO, GPU-Z and LibreHardwareMonitor use). So:
+
+| GPU | Hot spot | Memory junction |
+|---|---|---|
+| RTX 20, GTX 16, RTX 30, RTX 40 (Windows) | yes | GDDR6X cards (RTX 3070 Ti and up, RTX 4070 and up); not plain GDDR6 |
+| RTX 50 (Windows) | **no**: NVIDIA hides it on Blackwell. HWiNFO and HWMonitor read it by lower-level means that gpu-checkup does not use | where the driver reports it |
+| Older GPUs, or Linux | no | no |
+
+Because the call is undocumented, every value is range-checked (a hot spot must read at or above the edge temperature) and a sensor that fails the check is not used. When a sensor is not available, the report says why. The JSON report keeps the raw sensor values under `device.thermal_sensors_raw`, so a layout that is read wrong can be fixed.
 
 ## What it checks
 
 | Check | How | Fails or warns when |
 |---|---|---|
+| **Card identity** | The architecture, SM count, memory bus width and VRAM size from CUDA, compared with a table of GeForce models and their genuine configurations (see [Is it a fake?](#is-it-a-fake)). | The hardware is not what the name claims (fail), matches no known configuration (warn), or the memory is rated well below the reference card (warn). |
 | **VRAM integrity** | CUDA kernels write and verify ~90% of free VRAM with address-in-address, walking 1s/0s, checkerboard, solid and random patterns, using moving inversions (verify P, write ~P, verify ~P). Every error is logged with its offset and the flipped bits. | Any bit is wrong. If almost every error is on one bit of the word, the report points to a single data line or memory chip. |
 | **FP32 correctness (every SM)** | Each thread sums products of small integers stored in floats. Every partial sum stays far below 2^24, so the right answer is exact. Every block does the same work and records its SM id (`%smid`). | Any result differs from the integer reference. The report names the SM, so a faulty SM can be told apart from a faulty card. |
 | **Tensor-core correctness** | WMMA FP16 to FP32 GEMMs on values in [-2, 2], which are exact, compared with an integer reference. Runs on every warp. Needs compute capability 7.0+. | Any element is wrong. |
-| **Heat test** | 60 s (quick) or 10 min (full) of FMA load plus memory sweeps. NVML is sampled every 0.5 s for temperature, clocks, power, fan and throttle reasons. The exactness checks rerun every 10 s while the card is hot. A stretch where the GPU is busy but held at low clocks with no limit reported is reported as a power-saving state, with its length, clock and power. | Thermal or hardware slowdown throttling, peaks near the slowdown temperature, clocks sagging >15%, any wrong result while hot, or a power-saving state for half the test or more. |
+| **Heat test** | 60 s (quick) or 10 min (full) of FMA load plus memory sweeps. NVML is sampled every 0.5 s for temperature, clocks, power, fan and throttle reasons, and NVAPI for the [hot spot](#hot-spot-the-hottest-point-on-the-chip) and memory junction temperature where the GPU reports them. The exactness checks rerun every 10 s while the card is hot. A stretch where the GPU is busy but held at low clocks with no limit reported is reported as a power-saving state, with its length, clock and power. | Thermal or hardware slowdown throttling, peaks near the slowdown temperature, clocks sagging >15%, any wrong result while hot, a power-saving state for half the test or more, a hot spot more than 25 °C above the GPU temperature or at 100 °C, or memory at 100 °C. |
 | **VRAM integrity (hot)** | Random and inversion patterns rerun right after the heat test. | Errors that only appear when hot (often worn thermal pads). |
 | **Memory bandwidth** | Vectorised copy kernel, timed for about 0.4 s while NVML reads the memory clock, compared with spec: `2 x memory clock x bus width`. | Below 60% of spec (warn) or 40% (fail). |
 | **FP32 throughput** | FMA kernel, judged **per clock**: measured TFLOPS ÷ (SMs × FP32 lanes × 2 × the measured SM clock). Low clocks and broken silicon are reported separately. | Below 70% of the per-clock peak. |
-| **PCIe link & transfer speed** | Pinned host↔device copies, best of three runs per direction, while NVML reports the link generation and width under load (links drop to a slower mode when idle). | The link runs at a lower generation than the GPU and slot support (desktop: riser, seating, BIOS; laptop: usually power saving), is narrower than x8, or transfers are slow for the link they got. x8 on a chip that reports x16 is treated as normal, because laptops and many x60-class cards are wired with 8 lanes. |
+| **PCIe link & transfer speed** | Pinned host↔device copies after a second of warm-up, best of five runs per direction (each run is listed in the report), while NVML reports the link generation and width under load (links drop to a slower mode when idle). | The link runs at a lower generation than the GPU and slot support (desktop: riser, seating, BIOS; laptop: usually power saving), is narrower than x8, or transfers are slow for the link they got. x8 on a chip that reports x16 is treated as normal, because laptops and many x60-class cards are wired with 8 lanes. |
 | **Power limit** | NVML current vs default limit. | Lowered limit on a desktop card, which is common on ex-mining cards. Laptop limits are shown for information: the laptop maker sets them. |
 | **Power source** (laptops) | Windows power status at the start, every few seconds during the heat test, and at the end. | The laptop ran on battery for any part of the checkup, which understates speed and heat. |
 | **Memory error counters** | ECC, retired pages and remapped rows where the GPU reports them (workstation and datacenter cards). | Uncorrectable errors, pending retirements or remaps. |
-| **Driver error history** | Windows System log: `nvlddmkm` errors and display-driver resets (TDR, event 4101) in the last 30 days. | Any found. They count as a warning, because unstable overclocks and game bugs also cause them. |
+| **Driver error history** | Windows System log: `nvlddmkm` errors and display-driver resets (TDR, event 4101) in the 30 days before the checkup. Scanned after the speed tests, so the log query cannot get in the way of them. | Any found. They count as a warning, because unstable overclocks and game bugs also cause them. |
 | **Errors during the checkup** | The same log and counters, checked again for anything new while the tests ran. PCIe replay counter delta. | New driver errors or ECC errors while under test (fail), or link retransmissions (warn). |
 
 ## Build (Windows)
@@ -95,13 +192,14 @@ build.bat            :: builds for the GPU in this PC
 build.bat release    :: builds for every major GPU generation, so you can share the .exe
 ```
 
-`build.bat` finds `nvcc` and sets up the MSVC environment itself (via `vswhere`), so it works from a normal Command Prompt. CMake also works: `cmake -B build && cmake --build build --config Release`.
+`build.bat` finds `nvcc` and sets up the MSVC environment itself (via `vswhere`), so it works from a normal Command Prompt. **In PowerShell** (the default terminal in Windows 11 and VS Code), put `.\` in front of programs in the current folder: `.\build.bat`, `.\build\gpu-checkup.exe`. Otherwise PowerShell says the command is not recognized. CMake also works: `cmake -B build && cmake --build build --config Release`.
 
 ## Use
 
 ```bat
 build\gpu-checkup.exe            :: quick checkup, a little over a minute
 build\gpu-checkup.exe --full     :: 10-minute heat test and 3 VRAM passes (use this before buying a used card)
+build\gpu-checkup.exe --compare old.json  :: also show what changed since an earlier report
 build\gpu-checkup.exe --list     :: list GPUs
 build\gpu-checkup.exe --device 1 :: test the second GPU
 build\gpu-checkup.exe --help
@@ -143,7 +241,7 @@ gpu-checkup --simulate --sim-faults thermal,pcie,compute --soak 60
 gpu-checkup --simulate --sim-faults laptop,battery,powersave --soak 45
 ```
 
-Simulated faults: `compute`, `tensor`, `thermal`, `pcie`, `power`, and the laptop cases `laptop`, `battery`, `powersave`.
+Simulated faults: `compute`, `tensor`, `thermal`, `pcie`, `power`, `fake` (a card that claims to be a bigger model), `hotspot` (a cooler with poor contact), and the laptop cases `laptop`, `battery`, `powersave`.
 
 ## How it is built
 
@@ -158,27 +256,33 @@ src/
   kernels_common.h   per-element test logic shared by GPU, simulator and tests
   backend_cuda.cu    CUDA kernels + backend (VRAM, exactness, bandwidth, PCIe, FP32, heat)
   backend_sim.cpp    CPU simulator backend (--simulate)
+  gpu_db.cpp         GeForce models and their genuine configurations (card identity check)
+  compare.cpp        --compare: reads an earlier JSON report and works out what changed
+  json.cpp           small JSON reader for --compare (no dependencies)
   telemetry_nvml.cpp NVML, loaded at run time
+  nvapi_thermal.cpp  hot spot and memory junction temperature (Windows NVAPI)
   eventlog.cpp       Windows event log scan (nvlddmkm, TDR)
   checks.cpp         test orchestration and PASS/WARN/FAIL thresholds
   report.cpp         console, JSON and HTML output
 tests/test_core.cpp  unit tests (no GPU needed)
-tools/               clang type checks of the CUDA and Windows code without the toolkit or Windows
+tools/               clang type checks of the CUDA and Windows code, and a fake NVIDIA driver for the NVAPI reader
 tools/report-art/    SVG sources of the report's GPU drawing, and the script that embeds them
 ```
 
 Development checks that run without a GPU or Windows:
 - `ctest` runs the unit tests, which are also clean under ASan/UBSan.
 - `tools/check_cuda_syntax.sh` type-checks `backend_cuda.cu` in clang's CUDA mode, covering both the device and host passes.
-- `tools/check_windows_syntax.sh` type-checks the Windows-only code (console, NVML loading, event log).
+- `tools/check_windows_syntax.sh` type-checks the Windows-only code (console, NVML loading, event log, NVAPI sensors).
+- `tools/check_nvapi_reader.sh` runs the Windows hot-spot reader against a fake NVIDIA driver, with sanitizers: each GPU generation's sensor layout, old and new driver structure versions, picking the right GPU of two, sensors that read 0 until the GPU wakes, out-of-range values, and a missing driver.
 
-Both scripts use stand-in headers in `tools/`.
+These scripts use stand-in headers in `tools/`.
 
 ## Limits
 
 - A pass means these tests found no faults on this run. It is not a guarantee. Intermittent faults can hide; `--full` and repeat runs help.
 - The VRAM test can only use memory that nothing else is using, and it keeps 10% of that free so Windows does not run short (`--vram-pct`, up to 98). Expect roughly 75-90% of the total: 6.0-6.2 of 7.9 GB on the RTX 5050 test laptop. GPUs spread memory across all their chips, so every chip is still covered. The report shows how much was in use and how much was kept free.
-- GeForce cards do not report ECC, retired pages or memory-junction temperature, so those checks are skipped there.
+- GeForce cards do not report ECC or retired pages, so those checks are skipped there.
+- The hot spot is read on Windows only, and not on RTX 50 GPUs, where NVIDIA hides it. The memory junction temperature is only reported by GDDR6X and GDDR7 cards. See [Hot spot](#hot-spot-the-hottest-point-on-the-chip).
 - The heat test is an FMA plus memory load. Power-virus tools (FurMark, OCCT) can pull more power.
 - Driver event-log entries cover the whole PC and can come from software problems, so history only warns.
 
@@ -189,6 +293,7 @@ Both scripts use stand-in headers in `tools/`.
 - [x] Built with nvcc 13.5 + MSVC 17.14 (Build Tools for Visual Studio 2022) on Windows 11, first try, and run on a real GPU.
 - [x] Fault injection on real hardware: 25 bit flips planted, 25 errors reported, none missed or extra.
 - [ ] Desktop cards and more GPU generations.
+- [ ] 0.2.0 on real hardware. The CUDA backend did not change; the new card identity check and `--compare` are covered by unit tests, sanitizer runs and the simulator, and the identity check passes on the RTX 5050 Laptop GPU values recorded in `docs/real/`.
 
 Reports for this row are in [`docs/real/`](docs/real/).
 
@@ -197,6 +302,16 @@ Reports for this row are in [`docs/real/`](docs/real/).
 | RTX 5050 Laptop GPU (sm_120, 20 SMs, 128-bit) | 621.24 | 307 of 384 GB/s (80%) | 97% (14.04 TFLOPS at 2820 MHz) | 71 °C at 55 W | 6.0 GB VRAM (6.6 GB at `--vram-pct 95`), FP32 and tensor cores on all 20 SMs: no errors | 25 of 25 caught |
 
 ## Changelog
+
+**0.2.0** — is it the card it claims to be, and what changed since last time:
+- New **Card identity** check. The chip's architecture, SM count, memory bus and VRAM are compared with a table of GeForce GTX 10 to RTX 50 desktop and laptop models. A chip from another generation, or with far fewer SMs than any version of the model, fails: that is what a renamed (VBIOS-flashed) fake looks like. Other mismatches, and desktop memory rated well below the reference card, are warnings.
+- New `--compare FILE`: compares this run with an earlier JSON report (0.1.x reports included) and lists what got better or worse beyond normal run-to-run variation, plus checks whose result changed. It notes when the runs differ in GPU, mode, heat-test length or starting temperature or GPU power limit, or were stopped early, and leaves out VRAM errors planted with `--inject-vram-errors`. Shown in the console, as a before/after table in the HTML report and as `comparison` in the JSON.
+- New **hot spot** reading in the heat test: the hottest point on the chip, plus the memory junction temperature on GDDR6X and GDDR7 cards, read through NVAPI on Windows. The heat test warns when the hot spot runs more than 25 °C above the GPU temperature (dried paste or a badly seated cooler), or when the hot spot or memory reaches 100 °C, and stops if the hot spot reaches 110 °C. Both are drawn on the temperature chart and tracked by `--compare`. RTX 50 GPUs do not expose the hot spot; the report says so. `hotspot` simulator fault.
+- The driver error history is scanned after the speed tests instead of before them, so querying the Windows event log cannot get in the way of the measurements.
+- PCIe test: a full second of warm-up transfers before measuring (one copy each way was not enough for laptops waking from power saving), best of five runs per direction instead of three, and every run listed in the report, with a note when they vary widely. On a laptop, slow transfers on a healthy link now come with advice on the GPU mode: in Hybrid (Optimus) mode an RTX 5050 Laptop moved 9.5 GB/s, and 25.3 GB/s in dGPU mode. The note says when the GPU was not driving the screen (Hybrid mode). A warning no longer says "normal for a laptop" in the same line. `--compare` allows 30% for laptop PCIe speed (it ranged from 18.8 to 27.1 GB/s in the same mode within minutes), so normal swings are not called worse.
+- `--compare` records where the heat test started: when one run starts from a much warmer GPU, a peak that moved no further than the start is shown as changed, not worse, with a note.
+- The JSON report has a `metrics` object for each check with its numbers (GB/s, TFLOPS, °C, error counts), for scripts and for `--compare`.
+- Simulator: each run varies a little, like a real card (room temperature, boost clock, memory and PCIe speed), so comparisons look like real ones; `--seed` makes a run repeatable. `fake` fault; the simulated GPU is now called "Simulated GeForce RTX 3060" so it matches the model table. New sample report of a fake card.
 
 **0.1.4** — fixes from reviewing a real report:
 - The counts under the verdict no longer call an INFO check "skipped".

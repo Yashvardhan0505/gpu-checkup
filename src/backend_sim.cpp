@@ -17,6 +17,31 @@
 
 namespace gc {
 
+double sim_noise(uint32_t& x) {
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  return ((double)(x % 20001u) / 10000.0) - 1.0;
+}
+
+void sim_set_seed(uint32_t seed) {
+  SimState& st = sim_state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  uint32_t x = seed * 2654435761u + 0x9E3779B9u;
+  if (x == 0) x = 0x2545F491u;
+  for (int i = 0; i < 8; ++i) sim_noise(x);  // let nearby seeds diverge
+  SimVariation& v = st.var;
+  v.ambient_c = 3.0 * sim_noise(x);
+  v.cooler_c = 2.0 * sim_noise(x);
+  v.mem_bw = 1.0 + 0.008 * sim_noise(x);
+  v.h2d = 1.0 + 0.025 * sim_noise(x);
+  v.d2h = 1.0 + 0.025 * sim_noise(x);
+  v.clock_mhz = 15.0 * sim_noise(x);
+  v.fp32_eff = 0.95 + 0.004 * sim_noise(x);
+  st.temp = 37.0 + v.ambient_c;
+  st.rng = x;
+}
+
 SimState& sim_state() {
   static SimState s;
   return s;
@@ -43,9 +68,11 @@ bool sim_set_faults(const std::string& list, std::string& err) {
     else if (item == "battery") f.battery = true;
     else if (item == "laptop") f.laptop = true;
     else if (item == "powersave") f.powersave = true;
+    else if (item == "fake") f.fake = true;
+    else if (item == "hotspot") f.hotspot = true;
     else if (!item.empty()) {
       err = "unknown simulated fault '" + item +
-            "' (use compute,tensor,thermal,pcie,power,battery,laptop,powersave)";
+            "' (use compute,tensor,thermal,pcie,power,battery,laptop,powersave,fake)";
       return false;
     }
     start = end + 1;
@@ -69,7 +96,11 @@ class SimBackend : public Backend {
   bool simulated() const override { return true; }
   int device_count(std::string&) override { return 1; }
   std::string device_name(int) override {
-    return sim_state().faults.laptop ? "Simulated Laptop GPU" : "Simulated GPU (RTX 3060-class)";
+    // The names match the model table (the word "Simulated" is ignored there), so the
+    // identity check passes unless the "fake" fault makes the card claim to be a bigger one.
+    const SimFaults& f = sim_state().faults;
+    if (f.fake) return f.laptop ? "Simulated GeForce RTX 3080 Ti Laptop GPU" : "Simulated GeForce RTX 3080 Ti";
+    return f.laptop ? "Simulated Laptop GPU" : "Simulated GeForce RTX 3060";
   }
 
   bool open(int index, DeviceInfo& d, std::string& err) override {
@@ -101,11 +132,18 @@ class SimBackend : public Backend {
     sleep_ms(400);
     PcieResult r;
     bool slow = sim_state().faults.pcie;
-    r.h2d_gbps = slow ? 6.4 : 24.6;
-    r.d2h_gbps = slow ? 6.6 : 25.9;
+    const SimVariation& v = sim_state().var;
+    r.h2d_gbps = (slow ? 6.4 : 24.6) * v.h2d;
+    r.d2h_gbps = (slow ? 6.6 : 25.9) * v.d2h;
     r.bytes = bytes;
     r.reps = reps;
-    r.trials = 3;
+    r.trials = 5;
+    r.warmup_s = 1.0;
+    // The best run is the headline; the others land a few percent below it.
+    for (int t = 0; t < r.trials; ++t) {
+      r.h2d_runs.push_back(r.h2d_gbps * (t == 2 ? 1.0 : 0.95 + 0.01 * t));
+      r.d2h_runs.push_back(r.d2h_gbps * (t == 3 ? 1.0 : 0.95 + 0.01 * t));
+    }
     return r;
   }
 
@@ -113,7 +151,7 @@ class SimBackend : public Backend {
     SimLoad load(2);
     sleep_ms(400);
     BandwidthResult r;
-    r.copy_gbps = 321.5;
+    r.copy_gbps = 321.5 * sim_state().var.mem_bw;
     r.bytes = bytes;
     r.reps = reps;
     return r;
@@ -133,8 +171,9 @@ class SimBackend : public Backend {
     r.ms_per_launch = fp32_ms_;
     r.seconds = ms / 1000.0;
     (void)iters;
-    // ~95% of 28 SMs * 128 lanes * 2 FLOP * ~1.87 GHz
-    r.tflops = 28.0 * 128.0 * 2.0 * 1.87e9 * 0.95 / 1e12;
+    // ~95% of peak for 28 SMs * 128 lanes * 2 FLOP at the simulated boost clock
+    const SimVariation& v = sim_state().var;
+    r.tflops = 28.0 * 128.0 * 2.0 * (1905.0 + v.clock_mhz) * 1e6 * v.fp32_eff / 1e12;
     return r;
   }
 

@@ -190,17 +190,17 @@ bool run_query(const std::wstring& xpath, std::vector<DriverEvent>& out, std::st
 
 }  // namespace
 
-EventLogScan scan_driver_events(long long window_ms) {
+EventLogScan scan_driver_events(long long window_ms, long long skip_newest_ms) {
   EventLogScan scan;
   scan.supported = true;
   scan.window_hours = (double)window_ms / 3600000.0;
   if (window_ms < 1000) window_ms = 1000;
-  std::wstring age = std::to_wstring(window_ms);
-  std::wstring q_nv = L"*[System[Provider[@Name='nvlddmkm'] and TimeCreated[timediff(@SystemTime) <= " +
-                      age + L"]]]";
-  std::wstring q_tdr =
-      L"*[System[Provider[@Name='Display'] and (EventID=4101) and TimeCreated[timediff(@SystemTime) <= " +
-      age + L"]]]";
+  if (skip_newest_ms < 0) skip_newest_ms = 0;
+  // timediff() is the event's age in milliseconds.
+  std::wstring age = L"timediff(@SystemTime) <= " + std::to_wstring(window_ms + skip_newest_ms);
+  if (skip_newest_ms > 0) age += L" and timediff(@SystemTime) > " + std::to_wstring(skip_newest_ms);
+  std::wstring q_nv = L"*[System[Provider[@Name='nvlddmkm'] and TimeCreated[" + age + L"]]]";
+  std::wstring q_tdr = L"*[System[Provider[@Name='Display'] and (EventID=4101) and TimeCreated[" + age + L"]]]";
   std::vector<DriverEvent> events;
   std::string err;
   bool ok1 = run_query(q_nv, events, err);
@@ -213,7 +213,7 @@ EventLogScan scan_driver_events(long long window_ms) {
 
 #else
 
-EventLogScan scan_driver_events(long long window_ms) {
+EventLogScan scan_driver_events(long long window_ms, long long) {
   EventLogScan scan;
   scan.supported = false;
   scan.window_hours = (double)window_ms / 3600000.0;
