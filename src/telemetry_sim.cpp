@@ -55,7 +55,9 @@ class SimTelemetry : public Telemetry {
     bool saving = f.powersave && st.stress_started &&
                   std::chrono::duration<double>(now - st.stress_start).count() < 20.0;
     const SimVariation& v = st.var;
-    double target = load == 1 ? (saving ? 50.0 : (f.thermal ? 93.0 : 73.5 + v.cooler_c))
+    // The light heat-test load draws about 55% of the power limit, so it runs cooler.
+    const double light_drop = st.light_load ? 9.0 : 0.0;
+    double target = load == 1 ? (saving ? 50.0 : (f.thermal ? 93.0 - light_drop : 73.5 + v.cooler_c - light_drop))
                               : (load == 2 ? 52.0 + v.ambient_c : 37.0 + v.ambient_c);
     double tau = load ? 34.0 : 22.0;
     st.temp += (target - st.temp) * (1.0 - std::exp(-dt / tau));
@@ -77,7 +79,7 @@ class SimTelemetry : public Telemetry {
       double throttle = (f.thermal && st.temp > 84.0) ? (st.temp - 84.0) * 45.0 : 0.0;
       s.sm_mhz = (int)std::lround(1905.0 + v.clock_mhz - heat_drop - throttle + 12.0 * noise(st));
       s.mem_mhz = 7301;
-      s.power_w = limit - 3.5 + 3.0 * noise(st);
+      s.power_w = st.light_load ? 0.55 * limit + 1.5 * noise(st) : limit - 3.5 + 3.0 * noise(st);
       if (throttle > 0) s.power_w *= std::max(0.5, s.sm_mhz / (1905.0 + v.clock_mhz));  // lower clocks, less power
       s.reasons = 0;
       if (s.power_w > limit - 3.0) s.reasons |= reason::SwPowerCap;

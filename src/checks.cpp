@@ -1002,7 +1002,13 @@ constexpr int kMemJunctionWarnC = 100;
 CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo& d, bool have_telemetry) {
   CheckResult r = make("soak", "Heat test");
   fact(r, "Duration", mmss(run.ran_s) + (run.ran_s + 0.5 < run.requested_s ? " of " + mmss(run.requested_s) : ""));
-  fact(r, "Load", fmt("%d FP32 FMA launches (%.0f ms each) plus memory sweeps", run.steps, run.avg_step_ms));
+  if (run.heavy_load)
+    fact(r, "Load", fmt("heavy: tensor cores, FP32 and memory at once (%d launches of %.0f ms)", run.steps,
+                        run.avg_step_ms));
+  else
+    fact(r, "Load", fmt("%d FP32 FMA launches (%.0f ms each) plus memory sweeps", run.steps, run.avg_step_ms));
+  // Not shown in --compare; it tells it whether two heat tests used the same load.
+  metric(r, "heavy_load", "Heat test load", "", run.heavy_load ? 1.0 : 0.0, 0, 0.0, false, 0);
   if (run.max_temp_limit > 0) fact(r, "Safety stop at", fmt("%d C", run.max_temp_limit));
   if (st.temp_max >= 0) fact(r, "Temperature", fmt("%d C at start, %d C max, %d C at end", st.temp_start, st.temp_max, st.temp_end));
   if (st.hotspot_max >= 0) {
@@ -1144,7 +1150,20 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
   if (st.temp_rising && !run.aborted_temp)
     r.notes.push_back(fmt("The temperature was still climbing at the end (+%.1f C in the last stretch). Run --full "
                           "for a 10-minute test that reaches a steady temperature.", st.temp_rise_c));
-  r.notes.push_back("This test uses an FP32 FMA load plus memory sweeps. Power-virus tests (FurMark, OCCT) can run hotter.");
+  // Under the heavy load a GPU well below its power limit, with no heat or power
+  // limit, is held back by its top boost clock: it has no use for more power.
+  if (run.heavy_load && d.power_limit_w > 0 && st.power_avg > 0 && st.power_avg < 0.75 * d.power_limit_w &&
+      st.frac_power_cap < 0.05 && st.frac_thermal < 0.05 && st.frac_reliability > 0.5)
+    r.notes.push_back(fmt("The GPU drew %.0f W of its %.0f W limit because it was already at its top boost clock "
+                          "(the reliability limit), so it had no use for more power. Games that also load the CPU "
+                          "heat a laptop's shared cooler more.",
+                          st.power_avg, d.power_limit_w));
+  if (run.heavy_load)
+    r.notes.push_back("This test loads the tensor cores, FP32 units and memory at the same time, like a demanding "
+                      "game. Power-virus tests (FurMark, OCCT) can still run hotter.");
+  else
+    r.notes.push_back("This test used the light load (--heat-load light): FP32 arithmetic plus memory sweeps, well "
+                      "below most GPUs' power limit. The default heavy load runs closer to game temperatures.");
   return r;
 }
 
@@ -1427,10 +1446,10 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
 
   // ---- heat test preparation (before the VRAM test takes most of the memory)
   bool do_soak = !skip("soak") && opt.soak_seconds > 0;
-  bool stress_ready = false;
+  bool stress_ready = false, stress_heavy = false;
   if (do_soak && be.healthy() && !interrupted()) {
     try {
-      be.stress_prepare(30.0);
+      stress_heavy = be.stress_prepare(30.0, !opt.heat_light);
       stress_ready = true;
     } catch (const std::exception& e) {
       CheckResult r = make("soak", "Heat test");
@@ -1471,6 +1490,7 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
       SoakRun run;
       run.on_battery = battery_seen;
       run.requested_s = opt.soak_seconds;
+      run.heavy_load = stress_heavy;
       run.max_temp_limit = have_tel ? max_temp : -1;
       for (const auto& c : rep.checks)
         if ((c.id == "compute" || c.id == "tensor") && c.status == Status::Fail) run.cold_compute_failed = true;

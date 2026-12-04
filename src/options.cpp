@@ -40,6 +40,9 @@ std::string usage_text() {
       "  --device N           CUDA device index to test (default 0)\n"
       "  --list               List NVIDIA GPUs and exit\n"
       "  --soak SECONDS       Heat-test length (0 skips it)\n"
+      "  --heat-load KIND     heavy (default): tensor cores, FP32 and memory at once,\n"
+      "                       like a demanding game; light: the FP32 load of 0.2.0 and\n"
+      "                       older, to compare with their reports\n"
       "  --vram-pct P         Percent of free VRAM to test, 10-98 (default 90)\n"
       "  --max-temp C         Stop the heat test at this temperature\n"
       "                       (default: 2 C below the GPU's slowdown point, max 92)\n"
@@ -95,6 +98,16 @@ bool parse_options(int argc, char** argv, Options& o, std::string& err) {
         return false;
       }
       o.soak_set = true;
+    } else if (a == "--heat-load") {
+      const char* v = need("heavy or light");
+      if (!v) return false;
+      std::string k = lower(v);
+      if (k == "heavy") o.heat_light = false;
+      else if (k == "light") o.heat_light = true;
+      else {
+        err = "--heat-load expects heavy or light";
+        return false;
+      }
     } else if (a == "--vram-pct") {
       const char* v = need("a percentage");
       if (!v || !parse_int(v, 10, 98, o.vram_pct)) {

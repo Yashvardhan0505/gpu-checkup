@@ -331,7 +331,12 @@ class SimBackend : public Backend {
 
   void vram_release() override { chunks_.clear(); }
 
-  void stress_prepare(double target_ms) override { step_ms_ = target_ms; }
+  bool stress_prepare(double target_ms, bool heavy) override {
+    step_ms_ = target_ms;
+    std::lock_guard<std::mutex> lk(sim_state().mu);
+    sim_state().light_load = !heavy;
+    return heavy;
+  }
   double stress_step() override {
     SimState& st = sim_state();
     if (!st.stress_started) {

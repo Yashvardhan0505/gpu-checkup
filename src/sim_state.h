@@ -47,6 +47,7 @@ struct SimState {
   SimVariation var;
   SimFaults faults;
   bool stress_started = false;
+  bool light_load = false;  // --heat-load light: the 0.2.0 FMA load, well below the power limit
   std::chrono::steady_clock::time_point stress_start;
 };
 

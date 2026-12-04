@@ -13,6 +13,7 @@ struct Options {
   bool version = false;
   std::string mode = "quick";  // quick | full
   int soak_seconds = 60;
+  bool heat_light = false;  // --heat-load light: the lighter 0.2.0 load
   bool soak_set = false;
   int vram_pct = 90;
   int max_temp_c = -1;  // -1 = derive from the GPU's slowdown temperature
