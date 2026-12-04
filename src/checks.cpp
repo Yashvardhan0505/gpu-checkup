@@ -720,9 +720,12 @@ CheckResult eval_pcie(const PcieResult& r0, const DeviceInfo& d, const LinkObser
   r.tile_label = "PCIe transfer";
   r.tile_value = fmt_gbps(best);
   r.tile_sub = link.samples > 0 ? link_str(link.max_gen, link.max_width) + " under load" : "best direction";
-  // PCIe speed varies more from run to run than the other measurements.
-  metric(r, "h2d_gbps", "PCIe host to GPU", "GB/s", r0.h2d_gbps, +1, 0.10, true, 1);
-  metric(r, "d2h_gbps", "PCIe GPU to host", "GB/s", r0.d2h_gbps, +1, 0.10, true, 1);
+  // PCIe speed varies more from run to run than the other measurements, and far
+  // more on laptops: a real RTX 5050 Laptop gave 21.0 and then 27.1 GB/s in the
+  // same mode a few minutes apart, as the CPU and GPU share one power budget.
+  const double pcie_tol = d.laptop ? 0.30 : 0.10;
+  metric(r, "h2d_gbps", "PCIe host to GPU", "GB/s", r0.h2d_gbps, +1, pcie_tol, true, 1);
+  metric(r, "d2h_gbps", "PCIe GPU to host", "GB/s", r0.d2h_gbps, +1, pcie_tol, true, 1);
 
   bool degraded_gen = link.samples > 0 && d.pcie_max_gen > 0 && link.max_gen < d.pcie_max_gen;
   bool narrow = link.samples > 0 && d.pcie_max_width > 0 && link.max_width < d.pcie_max_width;

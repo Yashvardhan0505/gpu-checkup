@@ -382,6 +382,11 @@ static void test_thresholds() {
   EXPECT(dc.status == Status::Pass);
   EXPECT(dc.summary.find("(x8 is normal for a laptop)") != std::string::npos);
   EXPECT(!note_has(dc, "Hybrid"));
+  // Laptop PCIe varies a lot between runs, so its compare tolerance is wider.
+  for (const auto& m : dc.metrics)
+    if (m.key == "h2d_gbps") EXPECT(m.tolerance == 0.30);
+  for (const auto& m : eval_pcie(p, d, full_link).metrics)
+    if (m.key == "h2d_gbps") EXPECT(m.tolerance == 0.10);
   DeviceInfo desk_slow = d;  // desktops keep the platform wording, no GPU-mode advice
   CheckResult dsc = eval_pcie(hybrid, desk_slow, full_link);
   EXPECT(!note_has(dsc, "Hybrid"));
