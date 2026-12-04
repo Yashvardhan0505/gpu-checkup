@@ -160,7 +160,7 @@ build.bat            :: builds for the GPU in this PC
 build.bat release    :: builds for every major GPU generation, so you can share the .exe
 ```
 
-`build.bat` finds `nvcc` and sets up the MSVC environment itself (via `vswhere`), so it works from a normal Command Prompt. CMake also works: `cmake -B build && cmake --build build --config Release`.
+`build.bat` finds `nvcc` and sets up the MSVC environment itself (via `vswhere`), so it works from a normal Command Prompt. **In PowerShell** (the default terminal in Windows 11 and VS Code), put `.\` in front of programs in the current folder: `.\build.bat`, `.\build\gpu-checkup.exe`. Otherwise PowerShell says the command is not recognized. CMake also works: `cmake -B build && cmake --build build --config Release`.
 
 ## Use
 
