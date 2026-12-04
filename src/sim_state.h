@@ -22,6 +22,7 @@ struct SimFaults {
   bool laptop = false;   // present the simulated GPU as a laptop GPU
   bool powersave = false;  // first ~20 s of the heat test stuck in a power-saving state
   bool fake = false;       // the card claims to be a model it is not (rebadged / flashed VBIOS)
+  bool hotspot = false;    // the cooler sits badly on the die: hot spot far above the GPU temperature
 };
 
 // How this simulated run differs from the last one. A real card never measures

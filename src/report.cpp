@@ -176,6 +176,8 @@ void write_samples(JsonWriter& j, const std::vector<TelemetrySample>& samples) {
     j.kv_int("util_pct", x.util_pct);
     j.kv_int("pcie_gen", x.pcie_gen);
     j.kv_int("pcie_width", x.pcie_width);
+    j.kv_int("hotspot_c", x.hotspot_c);
+    j.kv_int("mem_junction_c", x.mem_junction_c);
     j.end_object();
   }
   j.end_array();
@@ -231,6 +233,10 @@ std::string render_json(const Report& r) {
   j.kv_int("temp_gpu_max_c", d.temp_gpu_max_c);
   j.kv("driver_model", d.driver_model == 0 ? "WDDM" : d.driver_model == 1 ? "TCC" : d.driver_model == 2 ? "MCDM" : "");
   j.kv_int("display_active", d.display_active);
+  j.kv_bool("hotspot_sensor", d.hotspot_sensor);
+  j.kv_bool("mem_junction_sensor", d.mem_junction_sensor);
+  if (!d.thermal_note.empty()) j.kv("thermal_note", d.thermal_note);
+  if (!d.thermal_raw.empty()) j.kv("thermal_sensors_raw", d.thermal_raw);
   j.end_object();
 
   j.key("checks");
@@ -385,6 +391,13 @@ std::string soak_json(const Report& r) {
   series("sm", [](const TelemetrySample& x) { return (double)x.sm_mhz; });
   series("power", [](const TelemetrySample& x) { return x.power_w < 0 ? -1.0 : std::round(x.power_w * 10.0) / 10.0; });
   series("fan", [](const TelemetrySample& x) { return (double)x.fan_pct; });
+  bool any_hot = false, any_mem = false;
+  for (const auto& x : r.soak) {
+    any_hot = any_hot || x.hotspot_c >= 0;
+    any_mem = any_mem || x.mem_junction_c >= 0;
+  }
+  if (any_hot) series("hotspot", [](const TelemetrySample& x) { return (double)x.hotspot_c; });
+  if (any_mem) series("memj", [](const TelemetrySample& x) { return (double)x.mem_junction_c; });
   j.key("reasons");
   j.begin_array();
   for (const auto& x : r.soak) j.str(describe_reasons(x.reasons));
@@ -559,7 +572,14 @@ std::string render_html(const Report& r) {
     h += "<noscript><p class=\"hint\">Charts need JavaScript; the table below has every value.</p></noscript>";
     h += fmt("<details class=\"table-view\"><summary>Data table (%d samples)</summary><div class=\"scroll\"><table class=\"data\">",
              (int)r.soak.size());
-    h += "<thead><tr><th>Time</th><th>Temp</th><th>SM clock</th><th>Memory clock</th><th>Power</th><th>Fan</th><th>Clock limits</th></tr></thead><tbody>";
+    bool any_hot = false, any_mem = false;
+    for (const auto& x : r.soak) {
+      any_hot = any_hot || x.hotspot_c >= 0;
+      any_mem = any_mem || x.mem_junction_c >= 0;
+    }
+    h += std::string("<thead><tr><th>Time</th><th>Temp</th>") + (any_hot ? "<th>Hot spot</th>" : "") +
+         (any_mem ? "<th>Memory temp</th>" : "") +
+         "<th>SM clock</th><th>Memory clock</th><th>Power</th><th>Fan</th><th>Clock limits</th></tr></thead><tbody>";
     for (const auto& x : r.soak) {
       auto cell = [](long long v, const char* unit) {
         return v < 0 ? std::string("&ndash;") : fmt("%lld%s", v, unit);
@@ -567,6 +587,8 @@ std::string render_html(const Report& r) {
       long long tenths = std::llround(x.t * 10.0);
       h += "<tr><td>" + fmt("%lld:%02lld.%lld", tenths / 600, (tenths % 600) / 10, tenths % 10) + "</td><td>" +
            cell(x.temp_c, " &deg;C") + "</td><td>" +
+           (any_hot ? cell(x.hotspot_c, " &deg;C") + "</td><td>" : std::string()) +
+           (any_mem ? cell(x.mem_junction_c, " &deg;C") + "</td><td>" : std::string()) +
            cell(x.sm_mhz, " MHz") + "</td><td>" + cell(x.mem_mhz, " MHz") + "</td><td>" +
            (x.power_w < 0 ? std::string("&ndash;") : fmt("%.0f W", x.power_w)) + "</td><td>" + cell(x.fan_pct, "%") +
            "</td><td>" + html_escape(describe_reasons(x.reasons)) + "</td></tr>";

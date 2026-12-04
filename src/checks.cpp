@@ -248,10 +248,25 @@ SoakStats summarize_soak(const std::vector<TelemetrySample>& s) {
       st.temp_end = x.temp_c;
     }
     if (x.fan_pct >= 0) st.fan_max = std::max(st.fan_max, x.fan_pct);
+    if (x.hotspot_c >= 0) st.hotspot_max = std::max(st.hotspot_max, x.hotspot_c);
+    if (x.mem_junction_c >= 0) st.mem_junction_max = std::max(st.mem_junction_max, x.mem_junction_c);
     if (is_loaded(x)) loaded.push_back(&x);
   }
   st.loaded_samples = (int)loaded.size();
   if (loaded.empty()) return st;
+  {
+    // Hot-spot gap: the median over the second half of the load, once the cooler
+    // has warmed up. The median keeps one odd reading from deciding it.
+    std::vector<int> gaps;
+    double t_mid = (loaded.front()->t + loaded.back()->t) / 2.0;
+    for (const TelemetrySample* x : loaded)
+      if (x->t >= t_mid && x->hotspot_c >= 0 && x->temp_c >= 0) gaps.push_back(x->hotspot_c - x->temp_c);
+    if (!gaps.empty()) {
+      std::sort(gaps.begin(), gaps.end());
+      size_t n = gaps.size();
+      st.hotspot_gap = n % 2 ? gaps[n / 2] : (gaps[n / 2 - 1] + gaps[n / 2]) / 2.0;
+    }
+  }
 
   double t_first = loaded.front()->t, t_last = loaded.back()->t;
   double third = (t_last - t_first) / 3.0;
@@ -391,6 +406,11 @@ CheckResult eval_inventory(const DeviceInfo& d, const std::string& telemetry_sta
     fact(r, "Fans", d.laptop ? "run by the laptop (not reported to the GPU driver)" : "none reported");
   if (d.laptop) fact(r, "Form factor", "laptop GPU");
   fact(r, "Telemetry", telemetry_status);
+  if (d.nvml) {
+    fact(r, "Hot-spot sensor", d.hotspot_sensor ? "read through NVAPI" : "not reported");
+    if (d.mem_junction_sensor) fact(r, "Memory temperature sensor", "read through NVAPI");
+    if (!d.hotspot_sensor && !d.thermal_note.empty()) r.notes.push_back(d.thermal_note);
+  }
   if (!d.nvml)
     r.notes.push_back("NVML was not available, so clocks, temperatures, power and error counters could not be read.");
   if (d.driver_model == 0 && d.display_active == 1)
@@ -924,12 +944,26 @@ CheckResult eval_vram(const VramRunResult& v, const DeviceInfo& d, bool hot, uns
   return r;
 }
 
+// Hot spot minus GPU temperature: 10-20 C is normal; over 25 C means the cooler is
+// not in good contact with part of the die.
+constexpr int kHotspotGapWarnC = 25;
+constexpr int kHotspotWarnC = 100;
+constexpr int kMemJunctionWarnC = 100;
+
 CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo& d, bool have_telemetry) {
   CheckResult r = make("soak", "Heat test");
   fact(r, "Duration", mmss(run.ran_s) + (run.ran_s + 0.5 < run.requested_s ? " of " + mmss(run.requested_s) : ""));
   fact(r, "Load", fmt("%d FP32 FMA launches (%.0f ms each) plus memory sweeps", run.steps, run.avg_step_ms));
   if (run.max_temp_limit > 0) fact(r, "Safety stop at", fmt("%d C", run.max_temp_limit));
   if (st.temp_max >= 0) fact(r, "Temperature", fmt("%d C at start, %d C max, %d C at end", st.temp_start, st.temp_max, st.temp_end));
+  if (st.hotspot_max >= 0) {
+    std::string h = fmt("%d C max", st.hotspot_max);
+    if (st.hotspot_gap >= 0) h += fmt(", %.0f C above the GPU temperature under load", st.hotspot_gap);
+    fact(r, "Hot spot", h);
+  } else if (have_telemetry && st.temp_max >= 0) {
+    fact(r, "Hot spot", d.hotspot_sensor ? "no valid readings" : "not reported (see GPU details)");
+  }
+  if (st.mem_junction_max >= 0) fact(r, "Memory junction", fmt("%d C max", st.mem_junction_max));
   if (st.sm_first > 0 && st.sm_last > 0) fact(r, "SM clock", fmt("%.0f MHz first third, %.0f MHz last third", st.sm_first, st.sm_last));
   if (st.slow_seconds >= 1.0) fact(r, "Time in a power-saving state", mmss(st.slow_seconds));
   if (st.power_avg >= 0) {
@@ -950,9 +984,15 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
     r.tile_label = "Peak temperature";
     r.tile_value = fmt("%d \xC2\xB0""C", st.temp_max);
     r.tile_sub = "heat test, " + mmss(run.ran_s);
+    if (st.hotspot_max >= 0) r.tile_sub += fmt(", hot spot %d \xC2\xB0""C", st.hotspot_max);
   }
   metric(r, "ran_s", "Heat test length", "s", run.ran_s, 0, 0.2, true, 0);
   if (st.temp_max >= 0) metric(r, "temp_max_c", "Heat test peak temperature", "C", st.temp_max, -1, 3, false, 0);
+  if (st.hotspot_max >= 0) metric(r, "hotspot_max_c", "Heat test peak hot spot", "C", st.hotspot_max, -1, 3, false, 0);
+  if (st.hotspot_gap >= 0)
+    metric(r, "hotspot_gap_c", "Hot spot above GPU temperature", "C", st.hotspot_gap, -1, 3, false, 0);
+  if (st.mem_junction_max >= 0)
+    metric(r, "mem_junction_max_c", "Heat test peak memory temperature", "C", st.mem_junction_max, -1, 3, false, 0);
   if (st.sm_last > 0) metric(r, "sm_mhz_end", "Heat test SM clock (last third)", "MHz", st.sm_last, +1, 0.05, true, 0);
   if (st.power_avg >= 0) metric(r, "power_avg_w", "Heat test average power", "W", st.power_avg, 0, 0.10, true, 0);
   if (st.fan_max >= 0) metric(r, "fan_max_pct", "Heat test peak fan speed", "%", st.fan_max, -1, 10, false, 0);
@@ -980,7 +1020,9 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
     r.summary = fmt("Ran %s of load; no temperature data without NVML", mmss(run.ran_s).c_str());
     return r;
   }
-  if (run.aborted_temp)
+  if (run.aborted_hotspot)
+    warns.push_back(fmt("Stopped early: the hot spot reached %d C (safety limit %d C).", st.hotspot_max, kHotspotStopC));
+  else if (run.aborted_temp)
     warns.push_back(fmt("Stopped early at %d C (safety limit %d C).", st.temp_max, run.max_temp_limit));
   if (st.frac_thermal > 0.02)
     warns.push_back(fmt("The GPU throttled for heat %s of the time.", fmt_pct(st.frac_thermal).c_str()));
@@ -993,6 +1035,16 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
   if (st.sm_first > 0 && st.sm_last > 0 && st.sm_last < 0.85 * st.sm_first)
     warns.push_back(fmt("Clocks fell %.0f%% from the start to the end of the test.",
                         (1.0 - st.sm_last / st.sm_first) * 100.0));
+  const bool poor_contact = st.hotspot_gap > kHotspotGapWarnC;
+  if (poor_contact)
+    warns.push_back(fmt("The hot spot ran %.0f C above the GPU temperature (up to %d C is normal).", st.hotspot_gap,
+                        kHotspotGapWarnC));
+  if (st.hotspot_max >= kHotspotWarnC && !run.aborted_hotspot)
+    warns.push_back(fmt("The hot spot reached %d C. NVIDIA GPUs start slowing themselves down a little above "
+                        "100 C.", st.hotspot_max));
+  if (st.mem_junction_max >= kMemJunctionWarnC)
+    warns.push_back(fmt("The memory reached %d C. GDDR6X and GDDR7 memory slows itself down at about 105-110 C; "
+                        "worn or missing thermal pads on the memory chips are the usual cause.", st.mem_junction_max));
   if (!warns.empty() && st.fan_max >= 95)
     warns.push_back("The fans were at full speed, so the cooler is not keeping up: dust, dried thermal paste or "
                     "pads, or poor case airflow are the usual causes.");
@@ -1021,13 +1073,19 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
     for (size_t i = 1; i < warns.size(); ++i) r.notes.push_back(warns[i]);
   } else {
     r.status = Status::Pass;
+    std::string peak = st.hotspot_max >= 0 ? fmt("Peak %d C (hot spot %d C)", st.temp_max, st.hotspot_max)
+                                           : fmt("Peak %d C", st.temp_max);
     r.summary = st.temp_max >= 0
-                    ? fmt("Peak %d C, clocks held at %.0f MHz, no thermal throttling", st.temp_max,
+                    ? fmt("%s, clocks held at %.0f MHz, no thermal throttling", peak.c_str(),
                           st.sm_last > 0 ? st.sm_last : st.sm_first)
                     : std::string("Completed without problems");
     if (saving) r.summary += fmt("; %s in a power-saving state (see details)", mmss(st.slow_seconds).c_str());
   }
   if (saving) r.notes.insert(r.notes.begin(), saving_note);
+  if (poor_contact)
+    r.notes.insert(r.notes.begin(), "A big gap between the hot spot and the GPU temperature means the cooler is not "
+                                    "drawing heat evenly from the chip. Dried or pumped-out thermal paste, or a "
+                                    "cooler that sits unevenly, are the usual causes; a repaste usually fixes it.");
   if (st.frac_power_cap > 0.05)
     r.notes.push_back(fmt("The card sat at its power limit %s of the time. That is normal under full load.",
                           fmt_pct(st.frac_power_cap).c_str()));
@@ -1415,6 +1473,10 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
           run.aborted_temp = true;
           break;
         }
+        if (have_last && have_tel && last.hotspot_c >= kHotspotStopC) {
+          run.aborted_temp = run.aborted_hotspot = true;
+          break;
+        }
         auto now = clk::now();
         if (now >= next_check) {
           hot_check((uint32_t)run.hot_checks);
@@ -1425,6 +1487,8 @@ Report run_checkup(Backend& be, Telemetry& tel, const Options& opt, Console& con
           std::string line = fmt("Heat test %s / %s", mmss(el).c_str(), mmss(opt.soak_seconds).c_str());
           if (have_last) {
             if (last.temp_c >= 0) line += fmt(" | %d C", last.temp_c);
+            if (last.hotspot_c >= 0) line += fmt(" (hot spot %d C)", last.hotspot_c);
+            if (last.mem_junction_c >= 0) line += fmt(" | memory %d C", last.mem_junction_c);
             if (last.sm_mhz >= 0) line += fmt(" | %d MHz", last.sm_mhz);
             if (last.power_w >= 0) line += fmt(" | %.0f W", last.power_w);
             if (last.fan_pct >= 0) line += fmt(" | fan %d%%", last.fan_pct);

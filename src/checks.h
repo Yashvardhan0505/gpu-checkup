@@ -82,7 +82,13 @@ struct SoakStats {
   double slow_seconds = 0;
   double slow_clock = -1, slow_power = -1;
   double fast_clock = -1, fast_power = -1;
+  // Extra sensors (-1 = not reported).
+  int hotspot_max = -1;
+  double hotspot_gap = -1;  // typical hot spot minus GPU temperature under load (median, second half)
+  int mem_junction_max = -1;
 };
+// The heat test stops if the hot spot reaches this, whatever --max-temp says.
+constexpr int kHotspotStopC = 110;
 SoakStats summarize_soak(const std::vector<TelemetrySample>& s);
 
 struct SoakRun {
@@ -91,6 +97,7 @@ struct SoakRun {
   int steps = 0;
   double avg_step_ms = 0;
   bool aborted_temp = false;
+  bool aborted_hotspot = false;  // stopped because the hot spot reached kHotspotStopC
   bool interrupted = false;
   int max_temp_limit = -1;
   int hot_checks = 0;

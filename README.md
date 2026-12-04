@@ -2,7 +2,7 @@
 
 A health checkup for NVIDIA GPUs on Windows, desktop or laptop. One command runs a little over a minute of tests: hand-written CUDA kernels, live telemetry from the driver, and the Windows driver error log. You get PASS / WARN / FAIL for each check and an HTML report you can open and share.
 
-It answers one question: **is this card healthy, and does it perform the way this model should?** That matters most when you buy a used or ex-mining card, rent a cloud GPU, or chase random crashes. It also checks that the card **is the model it claims to be**: the chip, SM count, memory bus and VRAM are compared with a table of every GeForce GTX 10 to RTX 50 model, so a cheaper GPU with a renamed VBIOS is caught. Run it again later with `--compare` to see what changed since the last checkup.
+It answers one question: **is this card healthy, and does it perform the way this model should?** That matters most when you buy a used or ex-mining card, rent a cloud GPU, or chase random crashes. It also checks that the card **is the model it claims to be**: the chip, SM count, memory bus and VRAM are compared with a table of every GeForce GTX 10 to RTX 50 model, so a cheaper GPU with a renamed VBIOS is caught. During the heat test it also watches the **hot spot**, the hottest point on the chip, which shows dried thermal paste or a badly seated cooler long before the normal temperature does. Run it again later with `--compare` to see what changed since the last checkup.
 
 ## A real run: RTX 5050 Laptop GPU
 
@@ -47,13 +47,14 @@ GPU 0: Simulated GeForce RTX 3060 | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.
   WARN   PCIe link & transfer speed    Host->GPU 6.3 GB/s, GPU->host 6.4 GB/s at Gen3 x8
          - Under load the link ran at Gen3 x8, but this GPU and slot can do Gen4 x16. Common causes: a riser cable, a card that is not fully seated, dirty contacts, or the PCIe setting in the BIOS.
   PASS   Memory bandwidth              322 GB/s of 360 GB/s spec (89%)
-  PASS   FP32 compute throughput       12.92 TFLOPS, 95% of peak at 1892 MHz
+  PASS   FP32 compute throughput       12.92 TFLOPS, 95% of peak at 1898 MHz
   PASS   Tensor-core correctness       All 7168 results exact across 28 SMs
   PASS   FP32 correctness (every SM)   All 28672 results exact across 28 SMs
   PASS   VRAM integrity                No errors in 128 MB (13 patterns)
   WARN   Heat test                     The GPU throttled for heat 10% of the time.
-         - The card sat at its power limit 48% of the time. That is normal under full load.
-         - The temperature was still climbing at the end (+2.6 C in the last stretch). Run --full for a 10-minute test that reaches a steady temperature.
+         - The hot spot reached 101 C. NVIDIA GPUs start slowing themselves down a little above 100 C.
+         - The card sat at its power limit 40% of the time. That is normal under full load.
+         - The temperature was still climbing at the end (+2.7 C in the last stretch). Run --full for a 10-minute test that reaches a steady temperature.
          - This test uses an FP32 FMA load plus memory sweeps. Power-virus tests (FurMark, OCCT) can run hotter.
   PASS   VRAM integrity (hot)          No errors in 128 MB (4 patterns)
   PASS   Errors during the checkup     No new driver errors or error counters during the checkup
@@ -63,7 +64,7 @@ Finished in 73 s.
 ```
 ![Report from the simulator with two planted faults](docs/report-screenshot.png)
 
-Simulator reports: [with warnings](https://yashvardhan0505.github.io/gpu-checkup/sample-report-warnings.html) (compared with the healthy run), [healthy](https://yashvardhan0505.github.io/gpu-checkup/sample-report-healthy.html) and [a fake card](https://yashvardhan0505.github.io/gpu-checkup/sample-report-fake.html). All reports are also in [`docs/`](docs/); GitHub shows HTML files as source, so open the links above or download a file and open it in a browser.
+Simulator reports: [with warnings](https://yashvardhan0505.github.io/gpu-checkup/sample-report-warnings.html) (compared with the healthy run), [healthy](https://yashvardhan0505.github.io/gpu-checkup/sample-report-healthy.html) [a fake card](https://yashvardhan0505.github.io/gpu-checkup/sample-report-fake.html) and [a cooler with poor contact](https://yashvardhan0505.github.io/gpu-checkup/sample-report-hotspot.html) (hot spot). All reports are also in [`docs/`](docs/); GitHub shows HTML files as source, so open the links above or download a file and open it in a browser.
 
 ## Is it a fake?
 
@@ -127,6 +128,36 @@ Since then: 5 worse, 0 better, 11 about the same.
 
 A change counts when it is larger than the measurement normally varies: 5% for bandwidth, FP32 and clocks, 10% for PCIe and power, 3 °C for temperature, 10 points for fan speed, 5 points for time throttled, and any change in an error count. Use it before and after a repaste or new thermal pads, after a driver update, or every few months to see whether a card is wearing out. Reports from 0.1.x work too: their numbers are read back from the report text. The report notes when the two runs were on different GPUs or used different modes (a quick heat test peaks cooler than a full one).
 
+## Hot spot: the hottest point on the chip
+
+The temperature most tools show comes from one sensor at the edge of the GPU chip. The **hot spot** is the hottest of the many sensors spread across the chip. On a healthy card under load it runs 10 to 20 °C above the edge temperature. When the thermal paste has dried or pumped out, or the cooler sits unevenly, part of the chip loses contact: the edge temperature can still look fine while the hot spot runs 30 °C or more above it. It is a common reason an older card gets loud, hot and slow, and a repaste fixes it.
+
+The heat test reads the hot spot every half second alongside the GPU temperature, and on cards with GDDR6X or GDDR7 memory it also reads the **memory junction** temperature. The heat-test check warns when:
+
+- the hot spot runs **more than 25 °C above** the GPU temperature (the median over the second half of the test, so the warm-up and single odd readings do not count): the cooler is not in good contact with the chip;
+- the hot spot reaches **100 °C**;
+- the memory reaches **100 °C** (GDDR6X and GDDR7 slow themselves down at about 105 to 110 °C; worn thermal pads are the usual cause).
+
+The test also stops early if the hot spot reaches 110 °C. The report's temperature chart shows the hot spot (and memory) next to the GPU temperature, and `--compare` tracks the peak hot spot and the gap between runs, so a repaste shows up as an improvement.
+
+Simulated with `--sim-faults hotspot` (a cooler with poor contact; [full report](https://yashvardhan0505.github.io/gpu-checkup/sample-report-hotspot.html)):
+
+```
+  WARN   Heat test                     The hot spot ran 34 C above the GPU temperature (up to 25 C is normal).
+         - A big gap between the hot spot and the GPU temperature means the cooler is not drawing heat evenly from the chip. Dried or pumped-out thermal paste, or a cooler that sits unevenly, are the usual causes; a repaste usually fixes it.
+         - The hot spot reached 105 C. NVIDIA GPUs start slowing themselves down a little above 100 C.
+```
+
+**Where it can be read.** NVML, NVIDIA's documented monitoring library, reports only the edge temperature. The hot spot and memory junction are read through an undocumented call in NVAPI, the NVIDIA driver's Windows interface (the same call HWiNFO, GPU-Z and LibreHardwareMonitor use). So:
+
+| GPU | Hot spot | Memory junction |
+|---|---|---|
+| RTX 20, GTX 16, RTX 30, RTX 40 (Windows) | yes | GDDR6X cards (RTX 3070 Ti and up, RTX 4070 and up); not plain GDDR6 |
+| RTX 50 (Windows) | **no**: NVIDIA hides it on Blackwell. HWiNFO and HWMonitor read it by lower-level means that gpu-checkup does not use | where the driver reports it |
+| Older GPUs, or Linux | no | no |
+
+Because the call is undocumented, every value is range-checked (a hot spot must read at or above the edge temperature) and a sensor that fails the check is not used. When a sensor is not available, the report says why. The JSON report keeps the raw sensor values under `device.thermal_sensors_raw`, so a layout that is read wrong can be fixed.
+
 ## What it checks
 
 | Check | How | Fails or warns when |
@@ -135,7 +166,7 @@ A change counts when it is larger than the measurement normally varies: 5% for b
 | **VRAM integrity** | CUDA kernels write and verify ~90% of free VRAM with address-in-address, walking 1s/0s, checkerboard, solid and random patterns, using moving inversions (verify P, write ~P, verify ~P). Every error is logged with its offset and the flipped bits. | Any bit is wrong. If almost every error is on one bit of the word, the report points to a single data line or memory chip. |
 | **FP32 correctness (every SM)** | Each thread sums products of small integers stored in floats. Every partial sum stays far below 2^24, so the right answer is exact. Every block does the same work and records its SM id (`%smid`). | Any result differs from the integer reference. The report names the SM, so a faulty SM can be told apart from a faulty card. |
 | **Tensor-core correctness** | WMMA FP16 to FP32 GEMMs on values in [-2, 2], which are exact, compared with an integer reference. Runs on every warp. Needs compute capability 7.0+. | Any element is wrong. |
-| **Heat test** | 60 s (quick) or 10 min (full) of FMA load plus memory sweeps. NVML is sampled every 0.5 s for temperature, clocks, power, fan and throttle reasons. The exactness checks rerun every 10 s while the card is hot. A stretch where the GPU is busy but held at low clocks with no limit reported is reported as a power-saving state, with its length, clock and power. | Thermal or hardware slowdown throttling, peaks near the slowdown temperature, clocks sagging >15%, any wrong result while hot, or a power-saving state for half the test or more. |
+| **Heat test** | 60 s (quick) or 10 min (full) of FMA load plus memory sweeps. NVML is sampled every 0.5 s for temperature, clocks, power, fan and throttle reasons, and NVAPI for the [hot spot](#hot-spot-the-hottest-point-on-the-chip) and memory junction temperature where the GPU reports them. The exactness checks rerun every 10 s while the card is hot. A stretch where the GPU is busy but held at low clocks with no limit reported is reported as a power-saving state, with its length, clock and power. | Thermal or hardware slowdown throttling, peaks near the slowdown temperature, clocks sagging >15%, any wrong result while hot, a power-saving state for half the test or more, a hot spot more than 25 °C above the GPU temperature or at 100 °C, or memory at 100 °C. |
 | **VRAM integrity (hot)** | Random and inversion patterns rerun right after the heat test. | Errors that only appear when hot (often worn thermal pads). |
 | **Memory bandwidth** | Vectorised copy kernel, timed for about 0.4 s while NVML reads the memory clock, compared with spec: `2 x memory clock x bus width`. | Below 60% of spec (warn) or 40% (fail). |
 | **FP32 throughput** | FMA kernel, judged **per clock**: measured TFLOPS ÷ (SMs × FP32 lanes × 2 × the measured SM clock). Low clocks and broken silicon are reported separately. | Below 70% of the per-clock peak. |
@@ -209,7 +240,7 @@ gpu-checkup --simulate --sim-faults thermal,pcie,compute --soak 60
 gpu-checkup --simulate --sim-faults laptop,battery,powersave --soak 45
 ```
 
-Simulated faults: `compute`, `tensor`, `thermal`, `pcie`, `power`, `fake` (a card that claims to be a bigger model), and the laptop cases `laptop`, `battery`, `powersave`.
+Simulated faults: `compute`, `tensor`, `thermal`, `pcie`, `power`, `fake` (a card that claims to be a bigger model), `hotspot` (a cooler with poor contact), and the laptop cases `laptop`, `battery`, `powersave`.
 
 ## How it is built
 
@@ -247,7 +278,8 @@ Both scripts use stand-in headers in `tools/`.
 
 - A pass means these tests found no faults on this run. It is not a guarantee. Intermittent faults can hide; `--full` and repeat runs help.
 - The VRAM test can only use memory that nothing else is using, and it keeps 10% of that free so Windows does not run short (`--vram-pct`, up to 98). Expect roughly 75-90% of the total: 6.0-6.2 of 7.9 GB on the RTX 5050 test laptop. GPUs spread memory across all their chips, so every chip is still covered. The report shows how much was in use and how much was kept free.
-- GeForce cards do not report ECC, retired pages or memory-junction temperature, so those checks are skipped there.
+- GeForce cards do not report ECC or retired pages, so those checks are skipped there.
+- The hot spot is read on Windows only, and not on RTX 50 GPUs, where NVIDIA hides it. The memory junction temperature is only reported by GDDR6X and GDDR7 cards. See [Hot spot](#hot-spot-the-hottest-point-on-the-chip).
 - The heat test is an FMA plus memory load. Power-virus tools (FurMark, OCCT) can pull more power.
 - Driver event-log entries cover the whole PC and can come from software problems, so history only warns.
 
@@ -271,6 +303,7 @@ Reports for this row are in [`docs/real/`](docs/real/).
 **0.2.0** — is it the card it claims to be, and what changed since last time:
 - New **Card identity** check. The chip's architecture, SM count, memory bus and VRAM are compared with a table of GeForce GTX 10 to RTX 50 desktop and laptop models. A chip from another generation, or with far fewer SMs than any version of the model, fails: that is what a renamed (VBIOS-flashed) fake looks like. Other mismatches, and desktop memory rated well below the reference card, are warnings.
 - New `--compare FILE`: compares this run with an earlier JSON report (0.1.x reports included) and lists what got better or worse beyond normal run-to-run variation, plus checks whose result changed. It notes when the runs differ in GPU, mode or heat-test length, or were stopped early, and leaves out VRAM errors planted with `--inject-vram-errors`. Shown in the console, as a before/after table in the HTML report and as `comparison` in the JSON.
+- New **hot spot** reading in the heat test: the hottest point on the chip, plus the memory junction temperature on GDDR6X and GDDR7 cards, read through NVAPI on Windows. The heat test warns when the hot spot runs more than 25 °C above the GPU temperature (dried paste or a badly seated cooler), or when the hot spot or memory reaches 100 °C, and stops if the hot spot reaches 110 °C. Both are drawn on the temperature chart and tracked by `--compare`. RTX 50 GPUs do not expose the hot spot; the report says so. `hotspot` simulator fault.
 - The JSON report has a `metrics` object for each check with its numbers (GB/s, TFLOPS, °C, error counts), for scripts and for `--compare`.
 - Simulator: each run varies a little, like a real card (room temperature, boost clock, memory and PCIe speed), so comparisons look like real ones; `--seed` makes a run repeatable. `fake` fault; the simulated GPU is now called "Simulated GeForce RTX 3060" so it matches the model table. New sample report of a fake card.
 

@@ -59,6 +59,8 @@ struct TelemetrySample {
   int util_pct = -1;
   int pcie_gen = -1;
   int pcie_width = -1;
+  int hotspot_c = -1;       // hottest point on the die (Windows, NVAPI; not on RTX 50)
+  int mem_junction_c = -1;  // memory chip junction (GDDR6X / GDDR7, Windows, NVAPI)
 };
 
 // NVML clock event reason bits (same values as nvml.h).
@@ -112,6 +114,11 @@ struct DeviceInfo {
   int driver_model = -1;    // 0 WDDM, 1 TCC, 2 MCDM (Windows only)
   int display_active = -1;  // 1 = drives a display
   int num_fans = -1;
+  // Extra temperature sensors (see nvapi_thermal.h).
+  bool hotspot_sensor = false;
+  bool mem_junction_sensor = false;
+  std::string thermal_note;  // why a sensor is not available
+  std::string thermal_raw;   // raw sensor values, for reports from GPUs we have not seen
 };
 
 struct ErrorCounters {

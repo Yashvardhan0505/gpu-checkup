@@ -69,6 +69,7 @@ bool sim_set_faults(const std::string& list, std::string& err) {
     else if (item == "laptop") f.laptop = true;
     else if (item == "powersave") f.powersave = true;
     else if (item == "fake") f.fake = true;
+    else if (item == "hotspot") f.hotspot = true;
     else if (!item.empty()) {
       err = "unknown simulated fault '" + item +
             "' (use compute,tensor,thermal,pcie,power,battery,laptop,powersave,fake)";

@@ -57,7 +57,7 @@ std::string usage_text() {
       "                       detector works. The verdict of such a run is not a health result.\n"
       "  --simulate           Use a simulated GPU (no NVIDIA GPU needed; for development)\n"
       "  --sim-faults LIST    With --simulate: compute,tensor,thermal,pcie,power,\n"
-      "                       battery,laptop,powersave,fake\n"
+      "                       battery,laptop,powersave,fake,hotspot\n"
       "  --no-color           Plain console output\n"
       "  --no-pause           Do not wait for Enter when started by double-click\n"
       "  --verbose            More detail in the console\n"

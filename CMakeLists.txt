@@ -21,6 +21,7 @@ add_library(gpucheck_core STATIC
   src/report.cpp
   src/telemetry.cpp
   src/telemetry_nvml.cpp
+  src/nvapi_thermal.cpp
   src/telemetry_sim.cpp)
 target_include_directories(gpucheck_core PUBLIC src)
 find_package(Threads REQUIRED)

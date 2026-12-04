@@ -8,6 +8,7 @@
 #include <cstring>
 #include <string>
 
+#include "nvapi_thermal.h"
 #include "telemetry.h"
 
 #ifdef _WIN32
@@ -181,6 +182,10 @@ class NvmlTelemetry : public Telemetry {
       info.display_active = act;
     if (get(api_.DeviceGetNumFans, v)) info.num_fans = (int)v;
     if (info.bus_width_bits <= 0 && get(api_.DeviceGetMemoryBusWidth, v)) info.bus_width_bits = (int)v;
+    int edge = -1;
+    if (api_.DeviceGetTemperature && api_.DeviceGetTemperature(dev_, NVML_TEMPERATURE_GPU, &v) == NVML_SUCCESS)
+      edge = (int)v;
+    thermal_.open(info, edge);
   }
 
   TelemetrySample sample() override {
@@ -204,6 +209,7 @@ class NvmlTelemetry : public Telemetry {
       s.util_pct = (int)u.gpu;
     if (get(api_.DeviceGetCurrPcieLinkGeneration, v)) s.pcie_gen = (int)v;
     if (get(api_.DeviceGetCurrPcieLinkWidth, v)) s.pcie_width = (int)v;
+    if (thermal_.ready()) thermal_.read(s.temp_c, s.hotspot_c, s.mem_junction_c);
     return s;
   }
 
@@ -372,6 +378,7 @@ class NvmlTelemetry : public Telemetry {
   std::string status_;
   NvmlApi api_;
   nvmlDevice_t dev_ = nullptr;
+  NvapiThermal thermal_;
 };
 
 }  // namespace

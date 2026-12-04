@@ -36,6 +36,7 @@ class SimTelemetry : public Telemetry {
     d.driver_model = 0;
     d.display_active = 1;
     d.num_fans = f.laptop ? 0 : 2;
+    d.hotspot_sensor = true;  // an RTX 3060 reports its hot spot; its GDDR6 has no junction sensor
   }
 
   TelemetrySample sample() override {
@@ -77,6 +78,7 @@ class SimTelemetry : public Telemetry {
       s.sm_mhz = (int)std::lround(1905.0 + v.clock_mhz - heat_drop - throttle + 12.0 * noise(st));
       s.mem_mhz = 7301;
       s.power_w = limit - 3.5 + 3.0 * noise(st);
+      if (throttle > 0) s.power_w *= std::max(0.5, s.sm_mhz / (1905.0 + v.clock_mhz));  // lower clocks, less power
       s.reasons = 0;
       if (s.power_w > limit - 3.0) s.reasons |= reason::SwPowerCap;
       if (throttle > 0) s.reasons |= reason::SwThermal;
@@ -97,6 +99,13 @@ class SimTelemetry : public Telemetry {
       s.reasons = reason::GpuIdle;
       s.util_pct = 0;
       s.pcie_gen = 1;  // links downshift at idle
+    }
+    // The hot spot sits above the edge sensor by an amount that grows with power.
+    // A cooler that does not press evenly on the die (dried paste, a bad mount)
+    // roughly doubles that gap.
+    if (s.power_w >= 0) {
+      double gap = f.hotspot ? 6.0 + 0.17 * s.power_w : 3.0 + 0.075 * s.power_w;
+      s.hotspot_c = (int)std::lround(st.temp + gap + 0.5 * noise(st));
     }
     return s;
   }

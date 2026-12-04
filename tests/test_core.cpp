@@ -14,6 +14,7 @@
 #include "json.h"
 #include "eventlog.h"
 #include "kernels_common.h"
+#include "nvapi_thermal.h"
 #include "options.h"
 #include "report.h"
 #include "sim_state.h"
@@ -862,6 +863,158 @@ static Report sample_report() {
   return rep;
 }
 
+static bool has_metric(const CheckResult& r, const char* key) {
+  for (const auto& m : r.metrics)
+    if (m.key == key) return true;
+  return false;
+}
+
+static std::string fact_value(const CheckResult& r, const char* label) {
+  for (const auto& f : r.facts)
+    if (f.label == label) return f.value;
+  return "";
+}
+
+static void test_hotspot() {
+  // Sensor layout by generation.
+  ThermalLayout bw = thermal_layout_for(12, 0);
+  EXPECT_EQ(bw.hotspot_index, -1);
+  EXPECT_EQ(bw.mem_index, 2);
+  EXPECT(bw.note.find("RTX 50") != std::string::npos);
+  EXPECT_EQ(thermal_layout_for(8, 9).hotspot_index, 1);
+  EXPECT_EQ(thermal_layout_for(8, 9).mem_index, 7);
+  EXPECT_EQ(thermal_layout_for(8, 6).mem_index, 9);
+  EXPECT_EQ(thermal_layout_for(7, 5).hotspot_index, 1);
+  EXPECT_EQ(thermal_layout_for(6, 1).hotspot_index, -1);
+  EXPECT(!thermal_layout_for(6, 1).note.empty());
+  EXPECT(thermal_layout_for(8, 6).note.empty());
+
+  // Range checks: a hot spot sits at or above the edge sensor.
+  EXPECT(plausible_hotspot(90, 75));
+  EXPECT(plausible_hotspot(73, 75));   // sensors can disagree by a degree or two
+  EXPECT(!plausible_hotspot(60, 75));  // well below the edge: wrong sensor
+  EXPECT(!plausible_hotspot(130, -1));
+  EXPECT(!plausible_hotspot(0, 40));    // what a missing sensor reads
+  EXPECT(!plausible_hotspot(100, 40));  // 60 C above the edge: wrong sensor
+  EXPECT(plausible_hotspot(80, -1));
+  EXPECT(!plausible_mem_junction(0));
+  EXPECT(plausible_mem_junction(88));
+
+  DeviceInfo d = sample_device();
+  d.hotspot_sensor = true;
+  SoakRun run;
+  run.requested_s = 60;
+  run.ran_s = 60;
+  run.max_temp_limit = 91;
+  auto with_gap = [](int gap) {
+    std::vector<TelemetrySample> v = synth_soak(false, false);
+    for (auto& s : v) s.hotspot_c = s.temp_c + gap;
+    return v;
+  };
+
+  // Healthy: 14 C above the edge.
+  SoakStats ok = summarize_soak(with_gap(14));
+  EXPECT_EQ(ok.hotspot_max, 93);
+  EXPECT(std::fabs(ok.hotspot_gap - 14) < 0.01);
+  EXPECT_EQ(ok.mem_junction_max, -1);
+  CheckResult okr = eval_soak(ok, run, d, true);
+  EXPECT(okr.status == Status::Pass);
+  EXPECT(okr.summary.find("hot spot 93 C") != std::string::npos);
+  EXPECT(fact_value(okr, "Hot spot").find("14 C above") != std::string::npos);
+  EXPECT(has_metric(okr, "hotspot_max_c") && has_metric(okr, "hotspot_gap_c"));
+  EXPECT(!has_metric(okr, "mem_junction_max_c"));
+  EXPECT(okr.tile_sub.find("hot spot") != std::string::npos);
+
+  // One wild reading does not decide the gap (median of the second half).
+  std::vector<TelemetrySample> spiky = with_gap(14);
+  spiky[100].hotspot_c = spiky[100].temp_c + 45;
+  EXPECT(std::fabs(summarize_soak(spiky).hotspot_gap - 14) < 0.01);
+  // The warm-up does not count: a big gap only in the first half is ignored.
+  std::vector<TelemetrySample> warmup = with_gap(14);
+  for (int i = 0; i < 50; ++i) warmup[i].hotspot_c = warmup[i].temp_c + 30;
+  EXPECT(std::fabs(summarize_soak(warmup).hotspot_gap - 14) < 0.01);
+
+  // Poor cooler contact: 32 C above the edge.
+  CheckResult bad = eval_soak(summarize_soak(with_gap(32)), run, d, true);
+  EXPECT(bad.status == Status::Warn);
+  EXPECT(bad.summary.find("32 C above") != std::string::npos);
+  EXPECT(bad.notes.size() > 0 && bad.notes[0].find("repaste") != std::string::npos);
+  {
+    CheckResult at = eval_soak(summarize_soak(with_gap(25)), run, d, true);  // the limit is "over 25"
+    bool repaste = at.summary.find("repaste") != std::string::npos;
+    for (const auto& n : at.notes) repaste = repaste || n.find("repaste") != std::string::npos;
+    EXPECT(!repaste);
+  }
+
+  // Hot spot over 100 C, even with a normal gap.
+  CheckResult hot = eval_soak(summarize_soak(with_gap(22)), run, d, true);
+  EXPECT(hot.status == Status::Warn);
+  EXPECT(hot.summary.find("hot spot reached 101 C") != std::string::npos);
+
+  // Memory junction.
+  std::vector<TelemetrySample> mem = with_gap(14);
+  for (auto& s : mem) s.mem_junction_c = s.temp_c + 15;
+  SoakStats ms = summarize_soak(mem);
+  EXPECT_EQ(ms.mem_junction_max, 94);
+  CheckResult mr = eval_soak(ms, run, d, true);
+  EXPECT(mr.status == Status::Pass);
+  EXPECT_EQ(fact_value(mr, "Memory junction"), std::string("94 C max"));
+  EXPECT(has_metric(mr, "mem_junction_max_c"));
+  for (auto& s : mem) s.mem_junction_c = s.temp_c + 25;
+  CheckResult mh = eval_soak(summarize_soak(mem), run, d, true);
+  EXPECT(mh.status == Status::Warn);
+  EXPECT(mh.summary.find("memory reached 104 C") != std::string::npos);
+
+  // Safety stop on the hot spot.
+  SoakRun stopped = run;
+  stopped.aborted_temp = stopped.aborted_hotspot = true;
+  SoakStats st110 = summarize_soak(with_gap(14));
+  st110.hotspot_max = kHotspotStopC;
+  CheckResult sr = eval_soak(st110, stopped, d, true);
+  EXPECT(sr.status == Status::Warn);
+  EXPECT(sr.summary.find("hot spot reached 110 C (safety limit 110 C)") != std::string::npos);
+
+  // No sensor: say so, and do not change the verdict.
+  DeviceInfo none = sample_device();
+  none.hotspot_sensor = false;
+  none.thermal_note = "NVIDIA hides the hot-spot sensor on RTX 50 (Blackwell) GPUs.";
+  CheckResult nr = eval_soak(summarize_soak(synth_soak(false, false)), run, none, true);
+  EXPECT(nr.status == Status::Pass);
+  EXPECT(fact_value(nr, "Hot spot").find("not reported") != std::string::npos);
+  EXPECT(!has_metric(nr, "hotspot_max_c"));
+  none.nvml = true;
+  CheckResult inv = eval_inventory(none, "NVML 12");
+  EXPECT_EQ(fact_value(inv, "Hot-spot sensor"), std::string("not reported"));
+  bool noted = false;
+  for (const auto& n : inv.notes) noted = noted || n.find("RTX 50") != std::string::npos;
+  EXPECT(noted);
+  d.nvml = true;
+  EXPECT_EQ(fact_value(eval_inventory(d, "NVML 12"), "Hot-spot sensor"), std::string("read through NVAPI"));
+
+  // Reports carry the samples and the series, and --compare sees a worse gap.
+  Report a = sample_report();
+  a.soak = with_gap(14);
+  std::string json = render_json(a);
+  EXPECT(json.find("\"hotspot_c\":") != std::string::npos);
+  std::string html = render_html(a);
+  EXPECT(html.find("\"hotspot\":[") != std::string::npos);
+  EXPECT(html.find("<th>Hot spot</th>") != std::string::npos);
+  EXPECT(html.find("\"memj\":[") == std::string::npos);  // no memory sensor: no series
+  for (auto& c : a.checks)
+    if (c.id == "soak") c = eval_soak(summarize_soak(with_gap(14)), run, d, true);
+  Report b = a;
+  for (auto& c : b.checks)
+    if (c.id == "soak") c = eval_soak(summarize_soak(with_gap(32)), run, d, true);
+  PreviousRun prev;
+  std::string err;
+  EXPECT(parse_previous_run(render_json(a), prev, err));
+  Comparison cmp = compare_runs(prev, b);
+  bool gap_worse = false;
+  for (const auto& m : cmp.deltas)
+    if (m.key == "hotspot_gap_c") gap_worse = m.changed && m.verdict < 0;
+  EXPECT(gap_worse);
+}
+
 static void test_compare() {
   // A 0.1.4 report from real hardware: the numbers come back from its facts.
   PreviousRun old;
@@ -997,6 +1150,7 @@ int main() {
       {"card identity", test_gpu_identity},
       {"JSON reader", test_json_reader},
       {"compare runs", test_compare},
+      {"hot spot", test_hotspot},
   };
   for (const auto& t : tests) {
     int before = g_fail;
