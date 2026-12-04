@@ -269,6 +269,12 @@ Comparison compare_runs(const PreviousRun& p, const Report& now) {
       c.notes.push_back(fmt("The heat tests ran for different lengths (%.0f s, then %.0f s). A longer test runs "
                             "hotter, so temperatures and fan speeds are not directly comparable.",
                             d.before, d.after));
+  bool laptop_pcie_changed = false;
+  for (const auto& d : c.deltas) laptop_pcie_changed |= d.check_id == "pcie" && d.changed && now.dev.laptop;
+  if (laptop_pcie_changed)
+    c.notes.push_back("On a laptop the PCIe transfer speed swings widely from run to run (it depends on what the CPU "
+                      "and memory are doing), so a change is shown but not counted as better or worse. The PCIe "
+                      "check itself warns when transfers are too slow for the link.");
   // The heavy heat-test load (0.2.1) draws far more power than the light one, so
   // the heat-test numbers of two runs with different loads are not comparable.
   // Reports from 0.2.0 and older ran the light load.

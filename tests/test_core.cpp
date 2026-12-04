@@ -384,7 +384,9 @@ static void test_thresholds() {
   EXPECT(!note_has(dc, "Hybrid"));
   // Laptop PCIe varies a lot between runs, so its compare tolerance is wider.
   for (const auto& m : dc.metrics)
-    if (m.key == "h2d_gbps") EXPECT(m.tolerance == 0.30);
+    if (m.key == "h2d_gbps") EXPECT(m.tolerance == 0.30 && m.better == 0);  // laptops: changed, not worse
+  for (const auto& m : eval_pcie(p, d, full_link).metrics)
+    if (m.key == "h2d_gbps") EXPECT(m.better == 1);
   for (const auto& m : eval_pcie(p, d, full_link).metrics)
     if (m.key == "h2d_gbps") EXPECT(m.tolerance == 0.10);
   DeviceInfo desk_slow = d;  // desktops keep the platform wording, no GPU-mode advice
@@ -1181,6 +1183,41 @@ static void test_heat_load() {
   EXPECT(back_to_light.better == 0);  // 84 -> 70 C is the load, not a better cooler
 }
 
+static void test_compare_laptop_pcie() {
+  // Today's real run against the 27 Nov report: 26.2 -> 17.4 GB/s on a laptop
+  // whose PCIe speed ranged from 17.4 to 27.1 in the same mode.
+  PreviousRun old;
+  std::string err;
+  EXPECT(load_previous_run(GPUCHECK_SOURCE_DIR "/docs/real/rtx5050-laptop_quick-checkup.json", old, err));
+  Report r;
+  r.dev.name = "NVIDIA GeForce RTX 5050 Laptop GPU";
+  r.dev.laptop = true;
+  r.dev.pcie_max_gen = 5;
+  r.dev.pcie_max_width = 16;
+  r.mode = "quick";
+  PcieResult pr;
+  pr.h2d_gbps = 17.4;
+  pr.d2h_gbps = 14.5;
+  pr.bytes = 256u << 20;
+  pr.reps = 12;
+  LinkObservation link;
+  link.samples = 10;
+  link.max_gen = 5;
+  link.max_width = 8;
+  r.checks.push_back(eval_pcie(pr, r.dev, link));
+  EXPECT(r.checks[0].status == Status::Pass);
+  Comparison c = compare_runs(old, r);
+  EXPECT(c.worse == 0);
+  bool changed = false, note = false;
+  for (const auto& d : c.deltas) changed |= d.key == "h2d_gbps" && d.changed && d.verdict == 0;
+  for (const auto& n : c.notes) note |= n.find("swings widely") != std::string::npos;
+  EXPECT(changed && note);
+  r.dev.laptop = false;  // a desktop keeps "worse"
+  r.checks[0] = eval_pcie(pr, r.dev, link);
+  Comparison dc = compare_runs(old, r);
+  EXPECT(dc.worse == 2);
+}
+
 static void test_compare_power_limit() {
   PreviousRun old;
   std::string err;
@@ -1406,6 +1443,7 @@ int main() {
       {"compare: warm start", test_compare_warm_start},
       {"compare: power limit", test_compare_power_limit},
       {"heat-test load", test_heat_load},
+      {"compare: laptop PCIe", test_compare_laptop_pcie},
   };
   for (const auto& t : tests) {
     int before = g_fail;
