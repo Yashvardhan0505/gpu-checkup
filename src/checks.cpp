@@ -987,6 +987,9 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
     if (st.hotspot_max >= 0) r.tile_sub += fmt(", hot spot %d \xC2\xB0""C", st.hotspot_max);
   }
   metric(r, "ran_s", "Heat test length", "s", run.ran_s, 0, 0.2, true, 0);
+  // Where the test started matters for the peak: a GPU that is already warm peaks higher.
+  if (st.temp_start >= 0)
+    metric(r, "temp_start_c", "Heat test starting temperature", "C", st.temp_start, 0, 5, false, 0);
   if (st.temp_max >= 0) metric(r, "temp_max_c", "Heat test peak temperature", "C", st.temp_max, -1, 3, false, 0);
   if (st.hotspot_max >= 0) metric(r, "hotspot_max_c", "Heat test peak hot spot", "C", st.hotspot_max, -1, 3, false, 0);
   if (st.hotspot_gap >= 0)

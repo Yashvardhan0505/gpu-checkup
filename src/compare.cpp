@@ -84,6 +84,7 @@ void legacy_metrics(const JsonValue& c, PreviousCheck& out) {
   } else if (id == "soak") {
     std::vector<double> t = numbers_in(fact("Duration"));  // "1:00" or "0:45 of 1:00"
     if (t.size() >= 2) out.metrics.emplace_back("ran_s", t[0] * 60 + t[1]);
+    add_nth("temp_start_c", "Temperature", 0);  // "63 C at start, 71 C max, 71 C at end"
     add_nth("temp_max_c", "Temperature", 1);
     add_nth("sm_mhz_end", "SM clock", 1);
     add_nth("power_avg_w", "Power", 0);
@@ -265,6 +266,29 @@ Comparison compare_runs(const PreviousRun& p, const Report& now) {
       c.notes.push_back(fmt("The heat tests ran for different lengths (%.0f s, then %.0f s). A longer test runs "
                             "hotter, so temperatures and fan speeds are not directly comparable.",
                             d.before, d.after));
+  // A heat test that starts warmer peaks warmer. When the start moved at least as far
+  // as the peak, in the same direction, the peak says nothing about the cooler.
+  const MetricDelta* start = nullptr;
+  for (const auto& d : c.deltas)
+    if (d.key == "temp_start_c") start = &d;
+  if (start && start->changed) {
+    double moved = start->after - start->before;
+    for (auto& d : c.deltas) {
+      if (d.key != "temp_max_c" || !d.changed) continue;
+      double peak = d.after - d.before;
+      if (peak * moved > 0 && std::fabs(peak) <= std::fabs(moved) + 1.0 && d.verdict != 0) {
+        (d.verdict < 0 ? c.worse : c.better)--;
+        c.same++;
+        d.verdict = 0;  // shown as "changed", explained by the note
+      }
+    }
+    c.notes.push_back(fmt("This heat test started at %.0f C and the earlier one at %.0f C, so the GPU was already "
+                          "%s before the load began (room temperature, other programs, or on a laptop the power "
+                          "mode, since the CPU and GPU share one cooler). Peak temperatures are not directly "
+                          "comparable; compare runs that start from the same temperature, for example after the "
+                          "laptop has idled for a few minutes.",
+                          start->after, start->before, moved > 0 ? "warmer" : "cooler"));
+  }
   if (c.deltas.empty())
     c.notes.push_back("The previous report has no measurements in common with this run.");
   return c;

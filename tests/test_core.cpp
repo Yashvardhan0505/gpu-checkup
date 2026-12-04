@@ -1032,6 +1032,57 @@ static void test_hotspot() {
   EXPECT(gap_worse);
 }
 
+// The real 27 Nov report against a run like 4 Dec's: the heat test started 14 C warmer.
+static void test_compare_warm_start() {
+  PreviousRun old;
+  std::string err;
+  EXPECT(load_previous_run(GPUCHECK_SOURCE_DIR "/docs/real/rtx5050-laptop_quick-checkup.json", old, err));
+  double start = -1;
+  for (const auto& c : old.checks)
+    for (const auto& m : c.metrics)
+      if (c.id == "soak" && m.first == "temp_start_c") start = m.second;
+  EXPECT(start == 63);  // read back from "63 C at start, 71 C max, 71 C at end"
+
+  auto run_with = [&](int t_start, int t_max) {
+    Report r;
+    r.dev.name = "NVIDIA GeForce RTX 5050 Laptop GPU";
+    r.mode = "quick";
+    SoakStats st;
+    st.temp_start = t_start;
+    st.temp_max = t_max;
+    st.temp_end = t_max;
+    st.reason_samples = st.loaded_samples = 10;
+    st.power_avg = 58;
+    st.power_max = 68;
+    st.sm_first = st.sm_last = 2766;
+    SoakRun run;
+    run.requested_s = 60;
+    run.ran_s = 60;
+    r.checks.push_back(eval_soak(st, run, r.dev, true));
+    return compare_runs(old, r);
+  };
+  auto verdict = [](const Comparison& c, const char* key) {
+    for (const auto& d : c.deltas)
+      if (d.key == key) return d.changed ? (d.verdict < 0 ? "worse" : d.verdict > 0 ? "better" : "changed") : "same";
+    return "missing";
+  };
+  auto noted = [](const Comparison& c) {
+    for (const auto& n : c.notes)
+      if (n.find("started at 77 C and the earlier one at 63 C") != std::string::npos) return true;
+    return false;
+  };
+  Comparison warm = run_with(77, 80);  // 4 Dec: started hot, rose 3 C
+  EXPECT_EQ(std::string(verdict(warm, "temp_max_c")), std::string("changed"));
+  EXPECT_EQ(std::string(verdict(warm, "temp_start_c")), std::string("changed"));
+  EXPECT(noted(warm));
+  EXPECT_EQ(warm.worse, 0);
+  Comparison same_start = run_with(64, 80);  // same start, 9 C hotter peak: a real change
+  EXPECT_EQ(std::string(verdict(same_start, "temp_max_c")), std::string("worse"));
+  EXPECT_EQ(same_start.worse, 1);
+  Comparison hotter = run_with(70, 90);  // started 7 C warmer but peaked 19 C higher: still worse
+  EXPECT_EQ(std::string(verdict(hotter, "temp_max_c")), std::string("worse"));
+}
+
 static void test_compare() {
   // A 0.1.4 report from real hardware: the numbers come back from its facts.
   PreviousRun old;
@@ -1168,6 +1219,7 @@ int main() {
       {"JSON reader", test_json_reader},
       {"compare runs", test_compare},
       {"hot spot", test_hotspot},
+      {"compare: warm start", test_compare_warm_start},
   };
   for (const auto& t : tests) {
     int before = g_fail;
