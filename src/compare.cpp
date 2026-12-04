@@ -219,6 +219,7 @@ Comparison compare_runs(const PreviousRun& p, const Report& now) {
     for (const auto& m : chk.metrics) {
       double before;
       if (skip_errors && m.key == "errors") continue;
+      if (m.key == "heavy_load") continue;  // which load ran, handled below
       if (!find_metric(*pc, m.key, before)) continue;
       MetricDelta d;
       d.check_id = chk.id;
@@ -268,6 +269,48 @@ Comparison compare_runs(const PreviousRun& p, const Report& now) {
       c.notes.push_back(fmt("The heat tests ran for different lengths (%.0f s, then %.0f s). A longer test runs "
                             "hotter, so temperatures and fan speeds are not directly comparable.",
                             d.before, d.after));
+  bool laptop_pcie_changed = false;
+  for (const auto& d : c.deltas) laptop_pcie_changed |= d.check_id == "pcie" && d.changed && now.dev.laptop;
+  if (laptop_pcie_changed)
+    c.notes.push_back("On a laptop the PCIe transfer speed swings widely from run to run (it depends on what the CPU "
+                      "and memory are doing), so a change is shown but not counted as better or worse. The PCIe "
+                      "check itself warns when transfers are too slow for the link.");
+  // The heavy heat-test load (0.2.1) draws far more power than the light one, so
+  // the heat-test numbers of two runs with different loads are not comparable.
+  // Reports from 0.2.0 and older ran the light load.
+  {
+    const PreviousCheck* ps = find_check(p, "soak");
+    const CheckResult* ns = nullptr;
+    for (const auto& chk : now.checks)
+      if (chk.id == "soak") ns = &chk;
+    if (ps && ns && judged(ps->status) && judged(ns->status)) {
+      double before_heavy = 0, now_heavy = 0;
+      find_metric(*ps, "heavy_load", before_heavy);
+      for (const auto& m : ns->metrics)
+        if (m.key == "heavy_load") now_heavy = m.value;
+      if ((before_heavy > 0.5) != (now_heavy > 0.5)) {
+        static const char* const load_keys[] = {"temp_max_c",  "sm_mhz_end",         "power_avg_w",
+                                                "fan_max_pct", "thermal_pct",        "mem_junction_max_c",
+                                                "hotspot_max_c", "hotspot_gap_c"};
+        for (auto& d : c.deltas) {
+          if (d.check_id != "soak" || d.verdict == 0) continue;
+          for (const char* k : load_keys)
+            if (d.key == k) {
+              (d.verdict < 0 ? c.worse : c.better)--;
+              c.same++;
+              d.verdict = 0;  // shown as "changed", explained by the note
+            }
+        }
+        c.notes.push_back(now_heavy > 0.5
+                              ? "This heat test used the heavy load (tensor cores, FP32 and memory at once) and the "
+                                "earlier one the light FP32 load of gpu-checkup 0.2.0 and older, so heat-test "
+                                "temperatures, power, clocks and fan speeds are not comparable. To compare with that "
+                                "report, run again with --heat-load light."
+                              : "This heat test used the light load (--heat-load light) and the earlier one the heavy "
+                                "load, so heat-test temperatures, power, clocks and fan speeds are not comparable.");
+      }
+    }
+  }
   // A heat test that starts warmer peaks warmer. When the start moved at least as far
   // as the peak, in the same direction, the peak says nothing about the cooler.
   const MetricDelta* start = nullptr;

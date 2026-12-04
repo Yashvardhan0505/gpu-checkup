@@ -384,7 +384,9 @@ static void test_thresholds() {
   EXPECT(!note_has(dc, "Hybrid"));
   // Laptop PCIe varies a lot between runs, so its compare tolerance is wider.
   for (const auto& m : dc.metrics)
-    if (m.key == "h2d_gbps") EXPECT(m.tolerance == 0.30);
+    if (m.key == "h2d_gbps") EXPECT(m.tolerance == 0.30 && m.better == 0);  // laptops: changed, not worse
+  for (const auto& m : eval_pcie(p, d, full_link).metrics)
+    if (m.key == "h2d_gbps") EXPECT(m.better == 1);
   for (const auto& m : eval_pcie(p, d, full_link).metrics)
     if (m.key == "h2d_gbps") EXPECT(m.tolerance == 0.10);
   DeviceInfo desk_slow = d;  // desktops keep the platform wording, no GPU-mode advice
@@ -748,6 +750,14 @@ static void test_options() {
   std::string err;
   EXPECT(parse({}, o, err));
   EXPECT_EQ(o.soak_seconds, 60);
+  EXPECT(!o.heat_light);  // the heavy load is the default
+  Options hl;
+  EXPECT(parse({"--heat-load", "LIGHT"}, hl, err) && hl.heat_light);
+  EXPECT(parse({"--heat-load", "heavy"}, hl, err) && !hl.heat_light);
+  Options bad_load;
+  EXPECT(!parse({"--heat-load", "max"}, bad_load, err));
+  EXPECT(err.find("heavy or light") != std::string::npos);
+  EXPECT(!parse({"--heat-load"}, bad_load, err));
   Options f;
   EXPECT(parse({"--full", "--device", "1", "--skip", "pcie,soak", "--seed", "7"}, f, err));
   EXPECT_EQ(f.soak_seconds, 600);
@@ -1092,6 +1102,122 @@ static void test_hotspot() {
 }
 
 // The real 27 Nov report against a run like 4 Dec's: the heat test started 14 C warmer.
+static void test_heat_load() {
+  // The report says which load ran, and records it for --compare.
+  auto soak_run = [](bool heavy, int t_start, int t_max, double power) {
+    Report r;
+    r.dev.name = "NVIDIA GeForce RTX 5050 Laptop GPU";
+    r.dev.laptop = true;
+    r.dev.power_limit_w = 100;
+    r.dev.power_default_w = 35;
+    r.mode = "quick";
+    SoakStats st;
+    st.temp_start = t_start;
+    st.temp_max = t_max;
+    st.temp_end = t_max;
+    st.reason_samples = st.loaded_samples = 10;
+    st.power_avg = power;
+    st.power_max = power + 5;
+    st.sm_first = st.sm_last = 2775;
+    st.frac_reliability = 1.0;
+    SoakRun run;
+    run.requested_s = 60;
+    run.ran_s = 60;
+    run.steps = 2000;
+    run.avg_step_ms = 30;
+    run.heavy_load = heavy;
+    r.checks.push_back(eval_soak(st, run, r.dev, true));
+    return r;
+  };
+  auto fact_of = [](const CheckResult& c, const char* label) {
+    for (const auto& f : c.facts)
+      if (f.label == label) return f.value;
+    return std::string();
+  };
+  auto has_note = [](const std::vector<std::string>& notes, const char* text) {
+    for (const auto& n : notes)
+      if (n.find(text) != std::string::npos) return true;
+    return false;
+  };
+  Report heavy = soak_run(true, 58, 84, 92);
+  const CheckResult& hc = heavy.checks[0];
+  EXPECT(fact_of(hc, "Load").find("heavy: tensor cores, FP32 and memory at once (2000 launches of 30 ms)") == 0);
+  EXPECT(has_note(hc.notes, "like a demanding game"));
+  EXPECT(!has_note(hc.notes, "had no use for more power"));  // 92 of 100 W
+  Report light = soak_run(false, 58, 70, 55);
+  EXPECT(fact_of(light.checks[0], "Load").find("FP32 FMA launches") != std::string::npos);
+  EXPECT(has_note(light.checks[0].notes, "--heat-load light"));
+  // Heavy load, but the GPU stays at its top boost clock far below the limit: say why.
+  Report capped = soak_run(true, 58, 72, 60);
+  EXPECT(has_note(capped.checks[0].notes, "drew 60 W of its 100 W limit"));
+  bool metric_heavy = false, metric_light = false;
+  for (const auto& m : hc.metrics) metric_heavy |= m.key == "heavy_load" && m.value == 1.0;
+  for (const auto& m : light.checks[0].metrics) metric_light |= m.key == "heavy_load" && m.value == 0.0;
+  EXPECT(metric_heavy && metric_light);
+
+  // --compare against the real 27 Nov report (0.1.4: light load, 63 -> 71 C).
+  PreviousRun old;
+  std::string err;
+  EXPECT(load_previous_run(GPUCHECK_SOURCE_DIR "/docs/real/rtx5050-laptop_quick-checkup.json", old, err));
+  auto verdict = [](const Comparison& c, const char* key) {
+    for (const auto& d : c.deltas)
+      if (d.key == key) return d.changed ? (d.verdict < 0 ? "worse" : d.verdict > 0 ? "better" : "changed") : "same";
+    return "missing";
+  };
+  Comparison vs_old = compare_runs(old, heavy);
+  EXPECT_EQ(std::string(verdict(vs_old, "temp_max_c")), std::string("changed"));  // 71 -> 84 C, not "worse"
+  EXPECT(vs_old.worse == 0);
+  EXPECT(has_note(vs_old.notes, "--heat-load light"));
+  for (const auto& d : vs_old.deltas) EXPECT(d.key != "heavy_load");  // not a row of its own
+  Comparison light_vs_old = compare_runs(old, soak_run(false, 63, 80, 55));
+  EXPECT_EQ(std::string(verdict(light_vs_old, "temp_max_c")), std::string("worse"));  // same load: judged
+  EXPECT(!has_note(light_vs_old.notes, "heavy load"));
+  // Two heavy runs, through the JSON report: judged as usual.
+  PreviousRun prev_heavy;
+  EXPECT(parse_previous_run(render_json(heavy), prev_heavy, err));
+  Comparison hh = compare_runs(prev_heavy, soak_run(true, 58, 92, 95));
+  EXPECT_EQ(std::string(verdict(hh, "temp_max_c")), std::string("worse"));
+  EXPECT(!has_note(hh.notes, "not comparable"));
+  Comparison back_to_light = compare_runs(prev_heavy, light);
+  EXPECT(has_note(back_to_light.notes, "used the light load"));
+  EXPECT(back_to_light.better == 0);  // 84 -> 70 C is the load, not a better cooler
+}
+
+static void test_compare_laptop_pcie() {
+  // Today's real run against the 27 Nov report: 26.2 -> 17.4 GB/s on a laptop
+  // whose PCIe speed ranged from 17.4 to 27.1 in the same mode.
+  PreviousRun old;
+  std::string err;
+  EXPECT(load_previous_run(GPUCHECK_SOURCE_DIR "/docs/real/rtx5050-laptop_quick-checkup.json", old, err));
+  Report r;
+  r.dev.name = "NVIDIA GeForce RTX 5050 Laptop GPU";
+  r.dev.laptop = true;
+  r.dev.pcie_max_gen = 5;
+  r.dev.pcie_max_width = 16;
+  r.mode = "quick";
+  PcieResult pr;
+  pr.h2d_gbps = 17.4;
+  pr.d2h_gbps = 14.5;
+  pr.bytes = 256u << 20;
+  pr.reps = 12;
+  LinkObservation link;
+  link.samples = 10;
+  link.max_gen = 5;
+  link.max_width = 8;
+  r.checks.push_back(eval_pcie(pr, r.dev, link));
+  EXPECT(r.checks[0].status == Status::Pass);
+  Comparison c = compare_runs(old, r);
+  EXPECT(c.worse == 0);
+  bool changed = false, note = false;
+  for (const auto& d : c.deltas) changed |= d.key == "h2d_gbps" && d.changed && d.verdict == 0;
+  for (const auto& n : c.notes) note |= n.find("swings widely") != std::string::npos;
+  EXPECT(changed && note);
+  r.dev.laptop = false;  // a desktop keeps "worse"
+  r.checks[0] = eval_pcie(pr, r.dev, link);
+  Comparison dc = compare_runs(old, r);
+  EXPECT(dc.worse == 2);
+}
+
 static void test_compare_power_limit() {
   PreviousRun old;
   std::string err;
@@ -1316,6 +1442,8 @@ int main() {
       {"hot spot", test_hotspot},
       {"compare: warm start", test_compare_warm_start},
       {"compare: power limit", test_compare_power_limit},
+      {"heat-test load", test_heat_load},
+      {"compare: laptop PCIe", test_compare_laptop_pcie},
   };
   for (const auto& t : tests) {
     int before = g_fail;

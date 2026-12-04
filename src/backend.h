@@ -81,8 +81,11 @@ class Backend {
   virtual int vram_inject_errors(int count, uint32_t seed) = 0;
   virtual void vram_release() = 0;
 
-  // Heat test. stress_step() runs one FMA launch plus one memory sweep and blocks.
-  virtual void stress_prepare(double target_ms) = 0;
+  // Heat test. stress_step() runs one load step (about target_ms) and blocks.
+  // The heavy load keeps the tensor cores, FP32 units and memory busy at once; the
+  // light one (0.2.0 and older) is an FMA launch plus a memory sweep. Returns
+  // whether the heavy load is in use.
+  virtual bool stress_prepare(double target_ms, bool heavy) = 0;
   virtual double stress_step() = 0;  // returns milliseconds
   virtual void stress_release() = 0;
 };

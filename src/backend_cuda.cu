@@ -96,6 +96,106 @@ __global__ void k_flops(float* out, int iters, float a, float b) {
   out[(size_t)blockIdx.x * blockDim.x + threadIdx.x] = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
 }
 
+// ---- heavy heat-test load
+//
+// Games keep the shader units, tensor cores and memory busy at the same time;
+// the FP32 kernel alone leaves most of a GPU's power budget unused (a real RTX
+// 5050 Laptop drew 56 W of its 100 W). In this kernel every block splits its
+// warps between the three, so they all run at once on every SM: 4 warps on the
+// tensor cores, 3 on FP32 FMA chains, 1 streaming memory. Every warp runs until
+// the same deadline, read from the GPU's global nanosecond timer, so the launch
+// lasts `run_ns` whatever the clocks do (short, for the Windows TDR watchdog) and
+// no unit sits idle waiting for another.
+constexpr int kBurnThreads = 256;  // 8 warps
+constexpr int kBurnTensorWarps = 4;
+constexpr int kBurnMemWarps = 1;   // the last warp(s) of each block
+static_assert(kBurnTensorWarps + kBurnMemWarps < kBurnThreads / 32, "the FP32 warps need at least one warp");
+
+__device__ __forceinline__ unsigned long long gc_globaltimer() {
+  unsigned long long t;
+  asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+  return t;
+}
+
+__global__ void __launch_bounds__(kBurnThreads) k_burn(const __half* tc_a, const __half* tc_b, float* out,
+                                                        const float4* __restrict__ mem_a, float4* __restrict__ mem_b,
+                                                        size_t mem_n, unsigned long long run_ns, int use_tc) {
+  const unsigned long long end = gc_globaltimer() + run_ns;
+  // A second stop, by SM clock cycles (5 per nanosecond, more than any GPU clocks),
+  // so a stuck timer cannot keep the kernel running into the TDR watchdog: at 1 GHz
+  // a 30 ms launch would end after 150 ms at most.
+  const long long c0 = clock64(), max_cycles = (long long)run_ns * 5;
+  auto keep_going = [&]() { return gc_globaltimer() < end && clock64() - c0 < max_cycles; };
+  const int warp = threadIdx.x / 32, lane = threadIdx.x & 31;
+  float sink = 0.0f;
+  if (warp >= kBurnThreads / 32 - kBurnMemWarps) {
+    // Memory: each block streams its own slice of the buffer, 4 loads in flight per lane.
+    size_t slice = mem_n / gridDim.x;
+    const float4* src = mem_a + slice * blockIdx.x;
+    float4* dst = mem_b + slice * blockIdx.x;
+    const size_t step = 32 * 4;
+    while (slice >= step && keep_going()) {
+      for (size_t i = lane; i + 96 < slice; i += step) {
+        float4 v0 = src[i], v1 = src[i + 32], v2 = src[i + 64], v3 = src[i + 96];
+        dst[i] = v0;
+        dst[i + 32] = v1;
+        dst[i + 64] = v2;
+        dst[i + 96] = v3;
+      }
+    }
+    if (slice < step)  // no buffer: keep the warp busy on arithmetic instead
+      use_tc = 0;
+    else
+      return;
+  }
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+  if (use_tc && warp < kBurnTensorWarps) {
+    using namespace nvcuda;
+    wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> a;
+    wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> b;
+    wmma::fragment<wmma::accumulator, 16, 16, 16, float> c0, c1;
+    wmma::load_matrix_sync(a, tc_a, 16);
+    wmma::load_matrix_sync(b, tc_b, 16);
+    wmma::fill_fragment(c0, 0.0f);
+    wmma::fill_fragment(c1, 0.0f);
+    while (keep_going()) {
+      for (int j = 0; j < 64; ++j) {  // two independent chains keep the tensor pipe full
+        wmma::mma_sync(c0, a, b, c0);
+        wmma::mma_sync(c1, a, b, c1);
+      }
+    }
+    sink = c0.x[0] + c1.x[0];
+    out[(size_t)blockIdx.x * blockDim.x + threadIdx.x] = sink;
+    return;
+  }
+#endif
+  (void)tc_a;
+  (void)tc_b;
+  (void)use_tc;
+  // FP32: the same eight FMA chains as k_flops.
+  float x0 = threadIdx.x * 1e-4f;
+  float x1 = x0 + 0.1f, x2 = x0 + 0.2f, x3 = x0 + 0.3f;
+  float x4 = x0 + 0.4f, x5 = x0 + 0.5f, x6 = x0 + 0.6f, x7 = x0 + 0.7f;
+  const float fa = 0.999f, fb = 0.001f;
+  while (keep_going()) {
+    for (int i = 0; i < 64; ++i) {
+      GC_UNROLL
+      for (int j = 0; j < kFlopsInner; ++j) {
+        x0 = fmaf(x0, fa, fb);
+        x1 = fmaf(x1, fa, fb);
+        x2 = fmaf(x2, fa, fb);
+        x3 = fmaf(x3, fa, fb);
+        x4 = fmaf(x4, fa, fb);
+        x5 = fmaf(x5, fa, fb);
+        x6 = fmaf(x6, fa, fb);
+        x7 = fmaf(x7, fa, fb);
+      }
+    }
+  }
+  sink = x0 + x1 + x2 + x3 + x4 + x5 + x6 + x7;
+  out[(size_t)blockIdx.x * blockDim.x + threadIdx.x] = sink;
+}
+
 __global__ void k_copy(const float4* __restrict__ src, float4* __restrict__ dst, size_t n) {
   size_t stride = (size_t)gridDim.x * blockDim.x;
   for (size_t i = (size_t)blockIdx.x * blockDim.x + threadIdx.x; i < n; i += stride) dst[i] = src[i];
@@ -540,10 +640,19 @@ class CudaBackend : public Backend {
 
   // --------------------------------------------------------------- stress
 
-  void stress_prepare(double target_ms) override {
+  bool stress_prepare(double target_ms, bool heavy) override {
     stress_release();
+    stress_heavy_ = heavy;
+    stress_ms_ = target_ms;
     stress_blocks_ = flops_blocks();
-    check(cudaMalloc(&stress_out_, (size_t)stress_blocks_ * kFlopsThreads * sizeof(float)), "cudaMalloc");
+    if (heavy) {
+      int per_sm = 0;
+      check(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, k_burn, kBurnThreads, 0), "occupancy");
+      if (per_sm < 1) per_sm = 1;
+      stress_blocks_ = sms_ * per_sm;  // one wave: every block runs from the start
+    }
+    const int threads = heavy ? kBurnThreads : kFlopsThreads;
+    check(cudaMalloc(&stress_out_, (size_t)stress_blocks_ * threads * sizeof(float)), "cudaMalloc");
     // Memory sweep buffers: keep them modest so the VRAM test still gets most of the memory.
     uint64_t fr = free_memory();
     size_t bytes = (size_t)std::min<uint64_t>(128ull << 20, fr / 16);
@@ -554,13 +663,38 @@ class CudaBackend : public Backend {
       check(cudaMemset(stress_a_, 3, bytes), "cudaMemset");
       stress_n_ = bytes / sizeof(float4);
     }
+    if (heavy) {
+      // Tensor-core operands: small non-zero integers of both signs (zeros switch
+      // fewer transistors and draw less power). Each launch starts its sums from
+      // zero, and they stay far below FP32's range within one launch.
+      stress_tc_ = cc_major_ >= 7;
+      if (stress_tc_) {
+        std::vector<uint16_t> h(2 * 256);
+        for (int i = 0; i < 512; ++i) h[i] = fp16_small_int((int)((i * 7 + 3) % 5) - 2);
+        check(cudaMalloc(&stress_tc_buf_, h.size() * sizeof(uint16_t)), "cudaMalloc");
+        check(cudaMemcpy(stress_tc_buf_, h.data(), h.size() * sizeof(uint16_t), cudaMemcpyHostToDevice),
+              "cudaMemcpy");
+      }
+      stress_step();  // module load, and a first check that the kernel runs here
+      check(cudaDeviceSynchronize(), "heat-test kernel");
+      return true;
+    }
     // ~85% of the step is the FMA kernel, the rest is the memory sweep.
     stress_iters_ = calibrate_flops((float*)stress_out_, stress_blocks_, target_ms * 0.85);
+    return false;
   }
 
   double stress_step() override {
     EventPair ev;
     check(cudaEventRecord(ev.a, 0), "cudaEventRecord");
+    if (stress_heavy_) {
+      const __half* tc = (const __half*)stress_tc_buf_;
+      k_burn<<<stress_blocks_, kBurnThreads>>>(tc, tc ? tc + 256 : nullptr, (float*)stress_out_,
+                                               (const float4*)stress_a_, (float4*)stress_b_, stress_n_,
+                                               (unsigned long long)(stress_ms_ * 1e6), stress_tc_ ? 1 : 0);
+      check(cudaGetLastError(), "heat-test launch");
+      return elapsed(ev);
+    }
     k_flops<<<stress_blocks_, kFlopsThreads>>>((float*)stress_out_, stress_iters_, 0.999f, 0.001f);
     if (stress_n_) {
       k_copy<<<grid_for(stress_n_), 256>>>((const float4*)stress_a_, (float4*)stress_b_, stress_n_);
@@ -574,7 +708,8 @@ class CudaBackend : public Backend {
     if (stress_out_) cudaFree(stress_out_);
     if (stress_a_) cudaFree(stress_a_);
     if (stress_b_) cudaFree(stress_b_);
-    stress_out_ = stress_a_ = stress_b_ = nullptr;
+    if (stress_tc_buf_) cudaFree(stress_tc_buf_);
+    stress_out_ = stress_a_ = stress_b_ = stress_tc_buf_ = nullptr;
     stress_n_ = 0;
   }
 
@@ -664,6 +799,10 @@ class CudaBackend : public Backend {
   size_t stress_n_ = 0;
   int stress_blocks_ = 1;
   int stress_iters_ = 1024;
+  bool stress_heavy_ = false;
+  bool stress_tc_ = false;
+  double stress_ms_ = 30.0;
+  void* stress_tc_buf_ = nullptr;
   void* fp32_out_ = nullptr;
   int fp32_blocks_ = 1;
 };

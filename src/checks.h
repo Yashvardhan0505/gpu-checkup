@@ -107,6 +107,7 @@ struct SoakRun {
   std::vector<unsigned> hot_bad_smids;
   bool cold_compute_failed = false;  // the cold correctness checks already failed
   bool on_battery = false;           // the laptop ran on battery during the test
+  bool heavy_load = false;           // tensor cores + FP32 + memory at once (else the 0.2.0 FMA load)
 };
 
 // ---- evaluation (pure) ---------------------------------------------------

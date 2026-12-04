@@ -17,6 +17,7 @@
 #define __constant__ __attribute__((constant))
 #define __forceinline__ __inline__ __attribute__((always_inline))
 #define __restrict__ __restrict
+#define __launch_bounds__(...) __attribute__((launch_bounds(__VA_ARGS__)))
 
 #include <__clang_cuda_builtin_vars.h>
 
@@ -111,7 +112,17 @@ static inline cudaError_t cudaMalloc(T** devPtr, size_t size) {
   return ::cudaMalloc((void**)(void*)devPtr, size);
 }
 
+// Typed overload: the kernel is passed as a function pointer.
+cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks, const void* func, int blockSize,
+                                                          size_t dynamicSMemSize);
+template <class T>
+static inline cudaError_t cudaOccupancyMaxActiveBlocksPerMultiprocessor(int* numBlocks, T func, int blockSize,
+                                                                        size_t dynamicSMemSize) {
+  return ::cudaOccupancyMaxActiveBlocksPerMultiprocessor(numBlocks, (const void*)func, blockSize, dynamicSMemSize);
+}
+
 // Device-side functions used by the kernels.
 static __device__ __inline__ float fmaf(float a, float b, float c) { return __builtin_fmaf(a, b, c); }
 __device__ unsigned long long atomicAdd(unsigned long long* address, unsigned long long val);
 __device__ unsigned int atomicAdd(unsigned int* address, unsigned int val);
+__device__ long long clock64(void);
