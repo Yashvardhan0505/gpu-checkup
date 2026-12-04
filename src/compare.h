@@ -22,6 +22,7 @@ struct PreviousRun {
   std::string version, started_at, mode, gpu_name, uuid, verdict;
   bool simulated = false;
   bool fault_injection = false;
+  bool interrupted = false;
   std::vector<PreviousCheck> checks;
 };
 

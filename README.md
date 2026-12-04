@@ -38,26 +38,28 @@ gpu-checkup 0.2.0  quick (custom) checkup  [SIMULATED GPU]
 GPU 0: Simulated GeForce RTX 3060 | sm_86 (8.6) | 28 SMs | 12.0 GB | driver 581.80 (simulated)
 
   INFO   GPU details                   Simulated GeForce RTX 3060, 12.0 GB, driver 581.80 (simulated)
+         - This GPU drives a display, so Windows keeps part of its VRAM and the VRAM test cannot cover all of it.
   PASS   Card identity                 Hardware matches a genuine GeForce RTX 3060 (28 SMs, 192-bit, 12 GB)
   PASS   Power limit                   At default (170 W)
   SKIP   Memory error counters         Not reported by this GPU (normal for GeForce cards)
+         - The VRAM pattern test below is the memory check that applies to this card.
   SKIP   Driver error history          Not scanned in simulation mode
-  WARN   PCIe link & transfer speed    Host->GPU 6.4 GB/s, GPU->host 6.6 GB/s at Gen3 x8
+  WARN   PCIe link & transfer speed    Host->GPU 6.3 GB/s, GPU->host 6.4 GB/s at Gen3 x8
          - Under load the link ran at Gen3 x8, but this GPU and slot can do Gen4 x16. Common causes: a riser cable, a card that is not fully seated, dirty contacts, or the PCIe setting in the BIOS.
   PASS   Memory bandwidth              322 GB/s of 360 GB/s spec (89%)
-  PASS   FP32 compute throughput       12.73 TFLOPS, 93% of peak at 1909 MHz
+  PASS   FP32 compute throughput       12.92 TFLOPS, 95% of peak at 1892 MHz
   PASS   Tensor-core correctness       All 7168 results exact across 28 SMs
   PASS   FP32 correctness (every SM)   All 28672 results exact across 28 SMs
   PASS   VRAM integrity                No errors in 128 MB (13 patterns)
-  WARN   Heat test                     The GPU throttled for heat 3% of the time.
-         - The card sat at its power limit 42% of the time. That is normal under full load.
-         - The temperature was still climbing at the end (+2.9 C in the last stretch). Run --full for a 10-minute test that reaches a steady temperature.
+  WARN   Heat test                     The GPU throttled for heat 10% of the time.
+         - The card sat at its power limit 48% of the time. That is normal under full load.
+         - The temperature was still climbing at the end (+2.6 C in the last stretch). Run --full for a 10-minute test that reaches a steady temperature.
          - This test uses an FP32 FMA load plus memory sweeps. Power-virus tests (FurMark, OCCT) can run hotter.
   PASS   VRAM integrity (hot)          No errors in 128 MB (4 patterns)
   PASS   Errors during the checkup     No new driver errors or error counters during the checkup
 
 Verdict: WARN  Needs a look. Usable, with 2 warnings to review (simulated GPU).
-Finished in 65 s.
+Finished in 73 s.
 ```
 ![Report from the simulator with two planted faults](docs/report-screenshot.png)
 
@@ -98,17 +100,29 @@ Every JSON report keeps its measurements, so a later run can be compared with it
 build\gpu-checkup.exe --compare gpu-checkup_NVIDIA-GeForce-RTX-3060_20261127-033645.json
 ```
 
-The console lists what changed beyond normal run-to-run variation (all measurements with `--verbose`), and the HTML report gets a before/after table. This is the warnings sample above compared with the healthy one:
+The console lists what changed beyond normal run-to-run variation (all measurements with `--verbose`), and the HTML report gets a before/after table. This is the warnings sample above compared with the healthy one, with `--verbose` so the unchanged measurements are listed too. Like a real card, the simulator never measures exactly the same twice: those drift by a percent or so, and only the planted faults count as worse:
 
 ```
-Compared with sample-report-healthy.json (2026-12-04 02:20:54, quick (custom), gpu-checkup 0.2.0):
-  PCIe host to GPU                      24.6 GB/s -> 6.4 GB/s       -74%       worse
-  PCIe GPU to host                      25.9 GB/s -> 6.6 GB/s       -75%       worse
-  Heat test peak temperature                 68 C -> 85 C           +17 C      worse
-  Heat test peak fan speed                    64% -> 89%            +25 points worse
+Compared with sample-report-healthy.json (2026-12-04 02:34:38, quick (custom), gpu-checkup 0.2.0):
+  PCIe host to GPU                        24.2 GB/s -> 6.3 GB/s       -74%       worse
+  PCIe GPU to host                        25.8 GB/s -> 6.4 GB/s       -75%       worse
+  Memory bandwidth                         324 GB/s -> 322 GB/s       -1%        same
+  FP32 throughput                      13.06 TFLOPS -> 12.92 TFLOPS   -1%        same
+  SM clock (FP32 test)                     1917 MHz -> 1892 MHz       -1%        same
+  Tensor-core wrong results                       0 -> 0              0          same
+  FP32 wrong results                              0 -> 0              0          same
+  VRAM errors                                     0 -> 0              0          same
+  Heat test length                             61 s -> 61 s           0%         same
+  Heat test peak temperature                   70 C -> 85 C           +15 C      worse
+  Heat test SM clock (last third)          1897 MHz -> 1830 MHz       -4%        same
+  Heat test average power                     166 W -> 167 W          0%         same
+  Heat test peak fan speed                      68% -> 91%            +23 points worse
+  Heat test time thermally throttled             0% -> 10%            +10 points worse
+  Wrong results while hot                         0 -> 0              0          same
+  VRAM errors (hot)                               0 -> 0              0          same
   PCIe link & transfer speed: PASS -> WARN
   Heat test: PASS -> WARN
-Since then: 4 worse, 0 better, 11 about the same (--verbose lists them).
+Since then: 5 worse, 0 better, 11 about the same.
 ```
 
 A change counts when it is larger than the measurement normally varies: 5% for bandwidth, FP32 and clocks, 10% for PCIe and power, 3 °C for temperature, 10 points for fan speed, 5 points for time throttled, and any change in an error count. Use it before and after a repaste or new thermal pads, after a driver update, or every few months to see whether a card is wearing out. Reports from 0.1.x work too: their numbers are read back from the report text. The report notes when the two runs were on different GPUs or used different modes (a quick heat test peaks cooler than a full one).
@@ -256,9 +270,9 @@ Reports for this row are in [`docs/real/`](docs/real/).
 
 **0.2.0** — is it the card it claims to be, and what changed since last time:
 - New **Card identity** check. The chip's architecture, SM count, memory bus and VRAM are compared with a table of GeForce GTX 10 to RTX 50 desktop and laptop models. A chip from another generation, or with far fewer SMs than any version of the model, fails: that is what a renamed (VBIOS-flashed) fake looks like. Other mismatches, and desktop memory rated well below the reference card, are warnings.
-- New `--compare FILE`: compares this run with an earlier JSON report (0.1.x reports included) and lists what got better or worse beyond normal run-to-run variation, plus checks whose result changed. Shown in the console, as a before/after table in the HTML report and as `comparison` in the JSON.
+- New `--compare FILE`: compares this run with an earlier JSON report (0.1.x reports included) and lists what got better or worse beyond normal run-to-run variation, plus checks whose result changed. It notes when the runs differ in GPU, mode or heat-test length, or were stopped early, and leaves out VRAM errors planted with `--inject-vram-errors`. Shown in the console, as a before/after table in the HTML report and as `comparison` in the JSON.
 - The JSON report has a `metrics` object for each check with its numbers (GB/s, TFLOPS, °C, error counts), for scripts and for `--compare`.
-- Simulator: `fake` fault; the simulated GPU is now called "Simulated GeForce RTX 3060" so it matches the model table. New sample report of a fake card.
+- Simulator: each run varies a little, like a real card (room temperature, boost clock, memory and PCIe speed), so comparisons look like real ones; `--seed` makes a run repeatable. `fake` fault; the simulated GPU is now called "Simulated GeForce RTX 3060" so it matches the model table. New sample report of a fake card.
 
 **0.1.4** — fixes from reviewing a real report:
 - The counts under the verdict no longer call an INFO check "skipped".

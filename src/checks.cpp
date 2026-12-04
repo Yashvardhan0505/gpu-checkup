@@ -951,6 +951,7 @@ CheckResult eval_soak(const SoakStats& st, const SoakRun& run, const DeviceInfo&
     r.tile_value = fmt("%d \xC2\xB0""C", st.temp_max);
     r.tile_sub = "heat test, " + mmss(run.ran_s);
   }
+  metric(r, "ran_s", "Heat test length", "s", run.ran_s, 0, 0.2, true, 0);
   if (st.temp_max >= 0) metric(r, "temp_max_c", "Heat test peak temperature", "C", st.temp_max, -1, 3, false, 0);
   if (st.sm_last > 0) metric(r, "sm_mhz_end", "Heat test SM clock (last third)", "MHz", st.sm_last, +1, 0.05, true, 0);
   if (st.power_avg >= 0) metric(r, "power_avg_w", "Heat test average power", "W", st.power_avg, 0, 0.10, true, 0);

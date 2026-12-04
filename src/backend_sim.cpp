@@ -17,6 +17,31 @@
 
 namespace gc {
 
+double sim_noise(uint32_t& x) {
+  x ^= x << 13;
+  x ^= x >> 17;
+  x ^= x << 5;
+  return ((double)(x % 20001u) / 10000.0) - 1.0;
+}
+
+void sim_set_seed(uint32_t seed) {
+  SimState& st = sim_state();
+  std::lock_guard<std::mutex> lk(st.mu);
+  uint32_t x = seed * 2654435761u + 0x9E3779B9u;
+  if (x == 0) x = 0x2545F491u;
+  for (int i = 0; i < 8; ++i) sim_noise(x);  // let nearby seeds diverge
+  SimVariation& v = st.var;
+  v.ambient_c = 3.0 * sim_noise(x);
+  v.cooler_c = 2.0 * sim_noise(x);
+  v.mem_bw = 1.0 + 0.008 * sim_noise(x);
+  v.h2d = 1.0 + 0.025 * sim_noise(x);
+  v.d2h = 1.0 + 0.025 * sim_noise(x);
+  v.clock_mhz = 15.0 * sim_noise(x);
+  v.fp32_eff = 0.95 + 0.004 * sim_noise(x);
+  st.temp = 37.0 + v.ambient_c;
+  st.rng = x;
+}
+
 SimState& sim_state() {
   static SimState s;
   return s;
@@ -106,8 +131,9 @@ class SimBackend : public Backend {
     sleep_ms(400);
     PcieResult r;
     bool slow = sim_state().faults.pcie;
-    r.h2d_gbps = slow ? 6.4 : 24.6;
-    r.d2h_gbps = slow ? 6.6 : 25.9;
+    const SimVariation& v = sim_state().var;
+    r.h2d_gbps = (slow ? 6.4 : 24.6) * v.h2d;
+    r.d2h_gbps = (slow ? 6.6 : 25.9) * v.d2h;
     r.bytes = bytes;
     r.reps = reps;
     r.trials = 3;
@@ -118,7 +144,7 @@ class SimBackend : public Backend {
     SimLoad load(2);
     sleep_ms(400);
     BandwidthResult r;
-    r.copy_gbps = 321.5;
+    r.copy_gbps = 321.5 * sim_state().var.mem_bw;
     r.bytes = bytes;
     r.reps = reps;
     return r;
@@ -138,8 +164,9 @@ class SimBackend : public Backend {
     r.ms_per_launch = fp32_ms_;
     r.seconds = ms / 1000.0;
     (void)iters;
-    // ~95% of 28 SMs * 128 lanes * 2 FLOP * ~1.87 GHz
-    r.tflops = 28.0 * 128.0 * 2.0 * 1.87e9 * 0.95 / 1e12;
+    // ~95% of peak for 28 SMs * 128 lanes * 2 FLOP at the simulated boost clock
+    const SimVariation& v = sim_state().var;
+    r.tflops = 28.0 * 128.0 * 2.0 * (1905.0 + v.clock_mhz) * 1e6 * v.fp32_eff / 1e12;
     return r;
   }
 

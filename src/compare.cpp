@@ -1,5 +1,6 @@
 #include "compare.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdlib>
 #include <filesystem>
@@ -81,6 +82,8 @@ void legacy_metrics(const JsonValue& c, PreviousCheck& out) {
       out.metrics.emplace_back("tested_gb", gb);
     }
   } else if (id == "soak") {
+    std::vector<double> t = numbers_in(fact("Duration"));  // "1:00" or "0:45 of 1:00"
+    if (t.size() >= 2) out.metrics.emplace_back("ran_s", t[0] * 60 + t[1]);
     add_nth("temp_max_c", "Temperature", 1);
     add_nth("sm_mhz_end", "SM clock", 1);
     add_nth("power_avg_w", "Power", 0);
@@ -130,6 +133,7 @@ bool parse_previous_run(const std::string& text, PreviousRun& out, std::string& 
   out.verdict = root.get_str("verdict");
   out.simulated = root.get_bool("simulated", false);
   out.fault_injection = root.get_bool("fault_injection", false);
+  out.interrupted = root.get_bool("interrupted", false);
   if (const JsonValue* d = root.get("device")) {
     out.gpu_name = d->get_str("name");
     out.uuid = d->get_str("uuid");
@@ -146,11 +150,16 @@ bool parse_previous_run(const std::string& text, PreviousRun& out, std::string& 
     pc.title = c.get_str("title");
     pc.status = status_from_label(c.get_str("status"));
     const JsonValue* m = c.get("metrics");
-    if (m && m->is_object()) {
+    if (m && m->is_object())
       for (const auto& kv : m->obj)
         if (kv.second.is_number()) pc.metrics.emplace_back(kv.first, kv.second.n);
-    } else {
-      legacy_metrics(c, pc);
+    // Fill anything the report's metrics lack (all of them before 0.2.0) from its facts.
+    PreviousCheck from_facts = pc;
+    from_facts.metrics.clear();
+    legacy_metrics(c, from_facts);
+    for (const auto& kv : from_facts.metrics) {
+      double unused;
+      if (!find_metric(pc, kv.first, unused)) pc.metrics.push_back(kv);
     }
     if (!pc.id.empty()) out.checks.push_back(pc);
   }
@@ -188,10 +197,15 @@ Comparison compare_runs(const PreviousRun& p, const Report& now) {
   c.before_gpu = p.gpu_name;
   c.before_verdict = p.verdict;
 
+  // Errors planted on purpose (--inject-vram-errors) are not a health result to compare with.
+  auto planted = [](const PreviousRun& run, bool now_injected, const std::string& id) {
+    return (run.fault_injection || now_injected) && id == "vram";
+  };
   for (const auto& chk : now.checks) {
     const PreviousCheck* pc = find_check(p, chk.id);
     if (!pc) continue;
-    if (judged(chk.status) && judged(pc->status) && chk.status != pc->status) {
+    bool skip_errors = planted(p, now.fault_injection, chk.id);
+    if (!skip_errors && judged(chk.status) && judged(pc->status) && chk.status != pc->status) {
       StatusChange sc;
       sc.id = chk.id;
       sc.title = chk.title;
@@ -201,6 +215,7 @@ Comparison compare_runs(const PreviousRun& p, const Report& now) {
     }
     for (const auto& m : chk.metrics) {
       double before;
+      if (skip_errors && m.key == "errors") continue;
       if (!find_metric(*pc, m.key, before)) continue;
       MetricDelta d;
       d.check_id = chk.id;
@@ -234,9 +249,20 @@ Comparison compare_runs(const PreviousRun& p, const Report& now) {
   if (p.simulated != now.simulated)
     c.notes.push_back(p.simulated ? "The previous report came from the simulator."
                                   : "This run is simulated, but the previous report is from a real GPU.");
-  if (p.fault_injection)
-    c.notes.push_back("The previous run planted VRAM errors on purpose (fault injection), so its error counts are "
-                      "not a health result.");
+  if (p.interrupted || now.interrupted)
+    c.notes.push_back(std::string(p.interrupted && now.interrupted ? "Both runs were"
+                                  : p.interrupted                  ? "The previous run was"
+                                                                   : "This run was") +
+                      " stopped early with Ctrl+C, so some tests did not finish and their results can differ.");
+  if (p.fault_injection || now.fault_injection)
+    c.notes.push_back(std::string(p.fault_injection ? "The previous run" : "This run") +
+                      " planted VRAM errors on purpose (fault injection), so the VRAM error counts are not "
+                      "compared.");
+  for (const auto& d : c.deltas)
+    if (d.key == "ran_s" && d.changed)
+      c.notes.push_back(fmt("The heat tests ran for different lengths (%.0f s, then %.0f s). A longer test runs "
+                            "hotter, so temperatures and fan speeds are not directly comparable.",
+                            d.before, d.after));
   if (c.deltas.empty())
     c.notes.push_back("The previous report has no measurements in common with this run.");
   return c;
@@ -277,13 +303,16 @@ void print_comparison(Console& con, const Comparison& c) {
   for (const auto& n : c.notes) con.print(con.dim("Note: " + n));
   // Unchanged measurements only with --verbose; the HTML report lists them all.
   int hidden = 0;
+  size_t width = 0;
+  for (const auto& d : c.deltas)
+    if (d.changed || con.verbose) width = std::max(width, d.label.size());
   for (const auto& d : c.deltas) {
     if (!d.changed && !con.verbose) {
       ++hidden;
       continue;
     }
     std::string label = d.label;
-    if (label.size() < 32) label += std::string(32 - label.size(), ' ');
+    if (label.size() < width) label += std::string(width - label.size(), ' ');
     std::string from = format_metric_value(d.before, d.unit, d.decimals);
     std::string to = format_metric_value(d.after, d.unit, d.decimals);
     std::string line = fmt("  %s %14s -> %-14s %-11s", label.c_str(), from.c_str(), to.c_str(),

@@ -24,19 +24,37 @@ struct SimFaults {
   bool fake = false;       // the card claims to be a model it is not (rebadged / flashed VBIOS)
 };
 
+// How this simulated run differs from the last one. A real card never measures
+// exactly the same twice: room temperature, boost clocks and memory and PCIe
+// speeds all move a little. Drawn once per run from the run's seed.
+struct SimVariation {
+  double ambient_c = 0;  // idle temperature offset (room temperature)
+  double cooler_c = 0;   // load temperature offset (room temperature, fan curve, dust)
+  double mem_bw = 1;     // memory bandwidth factor
+  double h2d = 1, d2h = 1;  // PCIe transfer factors
+  double clock_mhz = 0;  // boost clock offset
+  double fp32_eff = 0.95;  // FP32 per-clock efficiency
+};
+
 struct SimState {
   std::atomic<int> load{0};  // 0 idle, 1 heavy compute, 2 memory / PCIe traffic
   std::mutex mu;
   bool started = false;
   std::chrono::steady_clock::time_point last;
   double temp = 37.0;
-  uint32_t rng = 0x2545F491u;
+  uint32_t rng = 0x2545F491u;  // telemetry noise; reseeded by sim_set_seed
+  SimVariation var;
   SimFaults faults;
   bool stress_started = false;
   std::chrono::steady_clock::time_point stress_start;
 };
 
 SimState& sim_state();
+// Seeds this run's variation and noise. Called once at start-up: with --seed for a
+// repeatable run, otherwise from the clock, so two runs differ like real ones do.
+void sim_set_seed(uint32_t seed);
+// Uniform noise in [-1, 1] from a xorshift state.
+double sim_noise(uint32_t& state);
 PowerSource sim_power_source();
 // Parses "compute,thermal,pcie,power,tensor,..."; returns false on an unknown name.
 bool sim_set_faults(const std::string& list, std::string& err);

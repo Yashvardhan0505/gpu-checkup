@@ -731,6 +731,27 @@ static void test_gpu_identity() {
     EXPECT_EQ(normalize_gpu_name(m.key), std::string(m.key));
     for (const auto& v : m.variants) EXPECT(v.sms > 0 && v.bus_bits >= 64 && v.vram_gb >= 2);
   }
+  // Every genuine configuration in the table passes as itself; keys are unique per form factor.
+  for (size_t i = 0; i < gpu_models().size(); ++i) {
+    const GpuModel& m = gpu_models()[i];
+    for (size_t j = 0; j < i; ++j)
+      EXPECT(!(std::string(gpu_models()[j].key) == m.key && gpu_models()[j].laptop == m.laptop));
+    for (const auto& v : m.variants) {
+      DeviceInfo g;
+      g.name = std::string("NVIDIA ") + m.display;
+      g.laptop = is_laptop_gpu(g.name);
+      g.cc_major = m.cc_major;
+      g.cc_minor = m.cc_minor;
+      g.sm_count = v.sms;
+      g.bus_width_bits = v.bus_bits;
+      g.total_mem = (uint64_t)((v.vram_gb - 0.05) * (double)(1ull << 30));  // CUDA reports a bit less
+      if (v.ref_gbps > 0) g.max_mem_mhz = (int)(v.ref_gbps * 1e3 / (v.bus_bits / 8.0) / 2.0 + 1);
+      CheckResult r = eval_identity(g);
+      if (r.status != Status::Pass) std::printf("  identity: %s %d SMs -> %s\n", m.display, v.sms, r.summary.c_str());
+      EXPECT(r.status == Status::Pass);
+      EXPECT_EQ(g.laptop, m.laptop);
+    }
+  }
   EXPECT(vram_matches_nominal(8518369280ull, 8));   // the real RTX 5050 Laptop GPU
   EXPECT(!vram_matches_nominal(8518369280ull, 12));
   EXPECT(!vram_matches_nominal(4ull << 30, 8));
@@ -915,6 +936,35 @@ static void test_compare() {
   JsonValue jv;
   EXPECT(json_parse(json, jv, err));  // the writer's output is valid JSON
   EXPECT(format_metric_value(14.04, "TFLOPS", 2) == "14.04 TFLOPS");
+  EXPECT(std::fabs(value("soak", "ran_s") - 60) < 0.01);  // legacy "Duration 1:00"
+
+  // Planted VRAM errors (--inject-vram-errors) are not compared as a health change.
+  Report inj = sample_report();
+  inj.fault_injection = true;
+  VramRunResult vr;
+  vr.bytes_tested = 1ull << 30;
+  vr.total_errors = 25;
+  inj.checks.push_back(eval_vram(vr, inj.dev, false, 0));
+  PreviousRun pinj;
+  EXPECT(parse_previous_run(render_json(inj), pinj, err));
+  Report clean = sample_report();
+  vr.total_errors = 0;
+  clean.checks.push_back(eval_vram(vr, clean.dev, false, 0));
+  Comparison ci = compare_runs(pinj, clean);
+  EXPECT(ci.status_changes.empty());
+  EXPECT_EQ(ci.better, 0);
+  for (const auto& d : ci.deltas) EXPECT(d.key != "errors");
+  EXPECT(!ci.notes.empty());
+
+  // Heat tests of different lengths get a note.
+  Report shorter = sample_report();
+  for (auto& ch : shorter.checks)
+    for (auto& m : ch.metrics)
+      if (m.key == "ran_s") m.value = 10;
+  Comparison cl = compare_runs(prev, shorter);
+  bool noted = false;
+  for (const auto& n : cl.notes) noted |= n.find("different lengths") != std::string::npos;
+  EXPECT(noted);
   EXPECT(format_metric_value(12, "%", 0) == "12%");
 }
 

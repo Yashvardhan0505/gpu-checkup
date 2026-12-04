@@ -1,4 +1,5 @@
 // gpu-checkup: a health checkup for NVIDIA GPUs.
+#include <chrono>
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
@@ -81,6 +82,8 @@ int main(int argc, char** argv) {
       std::fprintf(stderr, "gpu-checkup: %s\n", err.c_str());
       return finish(2, pause);
     }
+    sim_set_seed(opt.seed_set ? opt.seed
+                              : (uint32_t)std::chrono::system_clock::now().time_since_epoch().count());
     be = make_sim_backend();
     tel = make_sim_telemetry();
   } else {

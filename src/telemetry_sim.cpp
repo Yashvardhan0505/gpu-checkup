@@ -8,12 +8,7 @@
 namespace gc {
 namespace {
 
-double noise(SimState& st) {  // deterministic xorshift noise in [-1, 1]
-  st.rng ^= st.rng << 13;
-  st.rng ^= st.rng >> 17;
-  st.rng ^= st.rng << 5;
-  return ((double)(st.rng % 20001u) / 10000.0) - 1.0;
-}
+double noise(SimState& st) { return sim_noise(st.rng); }  // in [-1, 1]; seeded per run
 
 class SimTelemetry : public Telemetry {
  public:
@@ -58,7 +53,9 @@ class SimTelemetry : public Telemetry {
 
     bool saving = f.powersave && st.stress_started &&
                   std::chrono::duration<double>(now - st.stress_start).count() < 20.0;
-    double target = load == 1 ? (saving ? 50.0 : (f.thermal ? 93.0 : 73.5)) : (load == 2 ? 52.0 : 37.0);
+    const SimVariation& v = st.var;
+    double target = load == 1 ? (saving ? 50.0 : (f.thermal ? 93.0 : 73.5 + v.cooler_c))
+                              : (load == 2 ? 52.0 + v.ambient_c : 37.0 + v.ambient_c);
     double tau = load ? 34.0 : 22.0;
     st.temp += (target - st.temp) * (1.0 - std::exp(-dt / tau));
 
@@ -77,7 +74,7 @@ class SimTelemetry : public Telemetry {
       double limit = f.power ? 125.0 : (f.laptop ? 115.0 : 170.0);
       double heat_drop = std::max(0.0, st.temp - 60.0) * 2.5;
       double throttle = (f.thermal && st.temp > 84.0) ? (st.temp - 84.0) * 45.0 : 0.0;
-      s.sm_mhz = (int)std::lround(1905.0 - heat_drop - throttle + 12.0 * noise(st));
+      s.sm_mhz = (int)std::lround(1905.0 + v.clock_mhz - heat_drop - throttle + 12.0 * noise(st));
       s.mem_mhz = 7301;
       s.power_w = limit - 3.5 + 3.0 * noise(st);
       s.reasons = 0;
