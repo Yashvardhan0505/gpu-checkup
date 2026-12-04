@@ -118,6 +118,35 @@ std::string trim_number(double v, int decimals) {
   return fmt("%.*f", decimals, v);
 }
 
+// Text from the earlier report is shown in the console and the HTML report. The
+// HTML side is escaped; for the console, drop control characters (a crafted
+// report could otherwise send terminal escape sequences: change the window
+// title, clear the screen, fake output), including the UTF-8 C1 controls, and
+// cap the length.
+std::string printable(const std::string& s) {
+  const size_t kMax = 200;
+  std::string o;
+  o.reserve(std::min(s.size(), kMax));
+  for (size_t i = 0; i < s.size() && o.size() < kMax; ++i) {
+    unsigned char c = (unsigned char)s[i];
+    if (c < 0x20 || c == 0x7F) continue;
+    if (c == 0xC2 && i + 1 < s.size() && (unsigned char)s[i + 1] >= 0x80 && (unsigned char)s[i + 1] <= 0x9F) {
+      ++i;  // U+0080..U+009F
+      continue;
+    }
+    o += (char)c;
+  }
+  // If the cap cut a UTF-8 character in two, drop its first part.
+  size_t lead = o.size();
+  while (lead > 0 && ((unsigned char)o[lead - 1] & 0xC0) == 0x80) --lead;
+  if (lead > 0) {
+    unsigned char c = (unsigned char)o[lead - 1];
+    size_t need = c >= 0xF0 ? 4 : c >= 0xE0 ? 3 : c >= 0xC0 ? 2 : 1;
+    if (o.size() - (lead - 1) < need) o.resize(lead - 1);
+  }
+  return o;
+}
+
 }  // namespace
 
 bool parse_previous_run(const std::string& text, PreviousRun& out, std::string& err) {
@@ -130,16 +159,16 @@ bool parse_previous_run(const std::string& text, PreviousRun& out, std::string& 
     err = "not a gpu-checkup JSON report";
     return false;
   }
-  out.version = root.get_str("version");
-  out.started_at = root.get_str("started_at");
-  out.mode = root.get_str("mode");
-  out.verdict = root.get_str("verdict");
+  out.version = printable(root.get_str("version"));
+  out.started_at = printable(root.get_str("started_at"));
+  out.mode = printable(root.get_str("mode"));
+  out.verdict = printable(root.get_str("verdict"));
   out.simulated = root.get_bool("simulated", false);
   out.fault_injection = root.get_bool("fault_injection", false);
   out.interrupted = root.get_bool("interrupted", false);
   if (const JsonValue* d = root.get("device")) {
-    out.gpu_name = d->get_str("name");
-    out.uuid = d->get_str("uuid");
+    out.gpu_name = printable(d->get_str("name"));
+    out.uuid = printable(d->get_str("uuid"));
   }
   const JsonValue* checks = root.get("checks");
   if (!checks || !checks->is_array()) {
@@ -149,8 +178,8 @@ bool parse_previous_run(const std::string& text, PreviousRun& out, std::string& 
   for (const auto& c : checks->arr) {
     if (!c.is_object()) continue;
     PreviousCheck pc;
-    pc.id = c.get_str("id");
-    pc.title = c.get_str("title");
+    pc.id = printable(c.get_str("id"));
+    pc.title = printable(c.get_str("title"));
     pc.status = status_from_label(c.get_str("status"));
     const JsonValue* m = c.get("metrics");
     if (m && m->is_object())
@@ -186,7 +215,7 @@ bool load_previous_run(const std::string& path, PreviousRun& out, std::string& e
     err = path + ": " + err;
     return false;
   }
-  out.file = std::filesystem::path(path).filename().string();
+  out.file = printable(std::filesystem::path(path).filename().string());
   return true;
 }
 
@@ -269,6 +298,8 @@ Comparison compare_runs(const PreviousRun& p, const Report& now) {
       c.notes.push_back(fmt("The heat tests ran for different lengths (%.0f s, then %.0f s). A longer test runs "
                             "hotter, so temperatures and fan speeds are not directly comparable.",
                             d.before, d.after));
+  bool lengths_differ = false;
+  for (const auto& d : c.deltas) lengths_differ |= d.key == "ran_s" && d.changed;
   bool laptop_pcie_changed = false;
   for (const auto& d : c.deltas) laptop_pcie_changed |= d.check_id == "pcie" && d.changed && now.dev.laptop;
   if (laptop_pcie_changed)
@@ -288,7 +319,10 @@ Comparison compare_runs(const PreviousRun& p, const Report& now) {
       find_metric(*ps, "heavy_load", before_heavy);
       for (const auto& m : ns->metrics)
         if (m.key == "heavy_load") now_heavy = m.value;
-      if ((before_heavy > 0.5) != (now_heavy > 0.5)) {
+      const bool loads_differ = (before_heavy > 0.5) != (now_heavy > 0.5);
+      // Different loads or very different lengths: the heat numbers are shown as
+      // changed, not better or worse, and a note says why.
+      if (loads_differ || lengths_differ) {
         static const char* const load_keys[] = {"temp_max_c",  "sm_mhz_end",         "power_avg_w",
                                                 "fan_max_pct", "thermal_pct",        "mem_junction_max_c",
                                                 "hotspot_max_c", "hotspot_gap_c"};
@@ -301,6 +335,8 @@ Comparison compare_runs(const PreviousRun& p, const Report& now) {
               d.verdict = 0;  // shown as "changed", explained by the note
             }
         }
+      }
+      if (loads_differ) {
         c.notes.push_back(now_heavy > 0.5
                               ? "This heat test used the heavy load (tensor cores, FP32 and memory at once) and the "
                                 "earlier one the light FP32 load of gpu-checkup 0.2.0 and older, so heat-test "
